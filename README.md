@@ -4,20 +4,20 @@ An interactive **Air Defense Radar Simulation & Mini-Game** built purely in **16
 
 ---
 
-## 🎥 Demo Video
+##  Demo Video
 > **[Watch the Project Demo Video Here](https://drive.google.com/file/d/1vCbVcRASbF6YhbuBgxpnMqYPc22hCCKA/view?usp=sharing)**  
-*(Replace `YOUR_VIDEO_LINK_HERE` with your YouTube or Google Drive link)*
-
 ---
-
-## 👥 Team Members
+## Presentation
+> **[Watch the Project Demo Presentation Here](https://www.canva.com/design/DAHdL3jbsU8/4X5JqYAGXq-DIt1ntqQMIg/edit)**  
+-------
+##  Team Members
 * **Maryam Ayman**
 * **Heba Ayman**
 * **Rawan Yasser**
 
 ---
 
-## ✨ Key Features
+##  Key Features
 
 ### 1. 180-Degree Air Defense Radar (`Mode 1`)
 * **IFF Target Identification:** Newly spawned or incoming targets initially appear in **Yellow (`UNK`)** and are dynamically verified into **Friend (`FRD` - Blue)** or **Enemy (`ENM` - Red)** the moment the sweep beam passes over them.
@@ -39,7 +39,7 @@ An interactive **Air Defense Radar Simulation & Mini-Game** built purely in **16
 
 ---
 
-## ⚙️ Technical Highlights
+##  Technical Highlights
 * **Double Buffering & VSync (`03DAh`):** Eliminates screen tearing and flickering using separate virtual memory segments (`BUFFER_SEG`, `BG_SEG`, `GAME_BUF_SEG`) and 32-bit `REP MOVSD` block transfers.
 * **Fixed-Point Math & Lookup Tables:** Pre-calculated `SIN` and `COS` tables avoid floating-point overhead on the 8086 architecture.
 * **Graphics Algorithms:** Custom implementations of **Bresenham's Line & Circle** algorithms and **DDA** line drawing in VGA Mode `13h` (`320x200`, 256 colors).
@@ -49,14 +49,9 @@ An interactive **Air Defense Radar Simulation & Mini-Game** built purely in **16
 
 ---
 
-## 🚀 How to Run (DOSBox + TASM)
+## How to Run (TASM)
 
-1. Open **DOSBox** and mount your project directory:
-   ```bat
-   mount c C:\(\path\to\project\)
-   c:
-   ```
-2. Assemble and link the source code using **TASM** and **TLINK**:
+1. Assemble and link the source code using **TASM** and **TLINK**:
    ```bat
    tasm radar.asm
    tlink radar.obj
