@@ -1,0 +1,2914 @@
+.MODEL LARGE                ; Use Large memory model (allows multiple 64KB segments)
+.386                        ; Enable 80386 instructions (like MOVSD, PUSHA, POPA)
+JUMPS                       ; Automatically fix long conditional jumps
+
+.STACK 1024                 ; Reserve 1024 bytes for the stack
+
+; ==========================================================
+; 1. MEMORY SEGMENTS (DOUBLE BUFFERING)
+; ==========================================================
+BUFFER_SEG SEGMENT
+    V_BUFFER DB 64000 DUP(0)    ; Virtual screen buffer for 180-deg radar (320x200)
+BUFFER_SEG ENDS
+
+BG_SEG SEGMENT
+    BG_BUFFER DB 64000 DUP(0)   ; Static background buffer (grid lines & circles)
+BG_SEG ENDS
+
+GAME_BUF_SEG SEGMENT
+    G_BUF DB 40000 DUP(0)       ; Virtual screen buffer for mini-game (200x200)
+GAME_BUF_SEG ENDS
+
+; ==========================================================
+; 2. CONSTANTS & MACROS
+; ==========================================================
+CENX    EQU 100                 ; Center X of the mini-game radar
+CENY    EQU 100                 ; Center Y of the mini-game radar
+RADIUS  EQU 92                  ; Radius of the mini-game radar circle
+
+; Macro to draw a filled rectangle (X, Y, Width, Height, Color)
+RECT MACRO p1,p2,p3,p4,p5
+    MOV rcX, p1
+    MOV rcY, p2
+    MOV rcW, p3
+    MOV rcH, p4
+    MOV rcC, p5
+    CALL FILL_RECT
+ENDM
+
+; Macro to draw a line (X0, Y0, X1, Y1, Color)
+DLINE MACRO p1,p2,p3,p4,p5
+    MOV lx0, p1
+    MOV ly0, p2
+    MOV lx1, p3
+    MOV ly1, p4
+    MOV lcol, p5
+    CALL DRAW_LINE
+ENDM
+
+; Macro to print a string at (Row, Col) with Color
+TXT MACRO p1,p2,p3,p4
+    LEA SI, p1
+    MOV DH, p2
+    MOV DL, p3
+    MOV BL, p4
+    CALL PRINT_STR_AT
+ENDM
+
+; ==========================================================
+; 3. DATA SEGMENT (.DATA)
+; ==========================================================
+.DATA
+    ; --- 180-Degree Radar Variables ---
+    CENTER_X        DW 160          ; Radar origin X (middle of 320px screen)
+    CENTER_Y        DW 180          ; Radar origin Y (bottom of 200px screen)
+    
+    CURR_ANGLE      DW 0            ; Current sweep beam angle (0 to 180)
+    SWEEP_DIR       DW 1            ; Sweep direction: 1 = left, -1 = right
+    SWEEP_SPEED     DW 1            ; Sweep speed (1 to 5)
+    IS_PAUSED       DB 0            ; Pause flag: 0 = running, 1 = paused
+    IS_JAMMED       DB 0            ; Jamming flag: 0 = clear, 1 = electronic jamming active
+    CURRENT_THEME   DB 0            ; Color theme: 0 = Green, 1 = Cyan, 2 = Amber
+
+    MAX_TARGETS     EQU 8           ; Maximum 8 targets on radar
+    T_ACTIVE        DW 1, 1, 1, 1, 0, 0, 0, 0       ; 1 = active target, 0 = empty slot
+    T_ANGLE         DW 35, 90, 140, 60, 0, 0, 0, 0  ; Target angle (0..180)
+    T_DIST          DW 95, 110, 115, 80, 0, 0, 0, 0 ; Target distance from center
+    T_TYPE          DW 2, 1, 2, 1, 0, 0, 0, 0       ; True type: 1 = Friend, 2 = Enemy
+    T_ID_TIMER      DW 1, 1, 1, 1, 0, 0, 0, 0       ; 1 = Yellow Unknown until sweep beam passes
+    T_BLIP          DW 180, 180, 180, 180, 0, 0, 0, 0
+    MOVE_TIMER      DW 0                            ; Timer to control target inward movement
+
+    M_ACTIVE        DW 0            ; Interceptor missile flag: 1 = launched, 0 = ready
+    M_TARGET_ID     DW 0            ; Index of the enemy target being chased
+    M_ANGLE         DW 0            ; Current missile angle
+    M_DIST          DW 0            ; Current missile distance from center
+
+    EXP_TIMER       DW 0            ; Explosion animation timer
+    EXP_X           DW 0            ; Explosion X position
+    EXP_Y           DW 0            ; Explosion Y position
+
+    SOUND_TIMER     DW 0            ; Non-blocking sound duration timer
+
+    MOUSE_COOLDOWN  DW 0            ; Prevents spawning too many targets on one click
+    M_CLICK_X       DW 0            ; Mouse click X coordinate
+    M_CLICK_Y       DW 0            ; Mouse click Y coordinate
+    M_CLICK_TYPE    DW 0            ; 1 = Right click (Friend), 2 = Left click (Enemy)
+
+    ; --- Menu & HUD Strings ($ = end of string for INT 21h) ---
+    SPLASH_TITLE    DB '=== 8086 AIR DEFENSE SYSTEM ===$'
+    SPLASH_SUB      DB '16-BIT ASSEMBLY PROJECT (TASM)$'
+    SPLASH_TEAM     DB 'BY: Maryam Ayman - Heba Ayman - Rawan Yasser$'
+    SPLASH_OPT1     DB '>>> PRESS [1] : AIR DEFENSE RADAR (180 DEG) <<<$'
+    SPLASH_OPT2     DB '>>> PRESS [2] : RADAR DEFENSE MINI-GAME     <<<$'
+    SPLASH_OPT3     DB '>>> PRESS [ESC] : EXIT TO DOS               <<<$'
+    SPLASH_CTRL1    DB 'RADAR: [Mouse L/R] Spawn | [J] Jamming | [+/-] Spd$'
+    SPLASH_CTRL2    DB '[T] Theme | [P] Pause | [C] Clear | [S] Save Log$'
+
+    HUD_ANG_LBL     DB 'ANG:$'
+    HUD_SPD_LBL     DB 'SPD:$'
+    HUD_PAUSE_TXT   DB 'PAUSED $'
+    HUD_RUN_TXT     DB 'ACTIVE $'
+    HUD_JAM_TXT     DB 'JAMMED!$'
+    HUD_LOG_TXT     DB 'SAVED!$'
+    HUD_TBL_HDR     DB 'ID TYP ANG DST$'
+    HUD_UNK_LBL     DB ' UNK $'
+    HUD_FRD_LBL     DB ' FRD $'
+    HUD_ENM_LBL     DB ' ENM $'
+    LOG_MSG_TIMER   DW 0
+
+    ; --- Blackbox File Logging Variables (0 = ASCIIZ end for DOS files) ---
+    LOG_FILENAME    DB 'LOG.TXT', 0
+    LOG_HANDLE      DW 0
+    LOG_HEADER      DB 13, 10, '--- RADAR SNAPSHOT ---', 13, 10
+    LOG_ENEMY_STR   DB 'ENEMY  | ANG:'
+    LOG_FRIEND_STR  DB 'FRIEND | ANG:'
+    LOG_DIST_STR    DB ' | DIST:'
+    LOG_NEWLINE     DB 13, 10
+    NUM_BUF         DB '000'        ; Buffer to convert numbers to 3 ASCII digits
+
+    ; --- Bresenham Circle & Line Helper Variables ---
+    C_RADIUS        DW 0
+    C_X             DW 0
+    C_Y             DW 0
+    C_D             DW 0
+    DRAW_COLOR      DB 02h          
+
+    L_X1            DW 0
+    L_Y1            DW 0
+    L_X2            DW 0
+    L_Y2            DW 0
+    L_DX            DW 0
+    L_DY            DW 0
+    L_SX            DW 0
+    L_SY            DW 0
+    L_ERR           DW 0
+
+    ; --- Pre-calculated COS & SIN Lookup Tables (scaled by 150 to avoid floats) ---
+    COS_TABLE DW 150,150,150,150,150,149,149,149,149,148,148,147,147,146,146,145
+              DW 144,143,143,142,141,140,139,138,137,136,135,134,132,131,130,129
+              DW 127,126,124,123,121,120,118,117,115,113,111,110,108,106,104,102
+              DW 100,98,96,94,92,90,88,86,84,82,79,77,75,73,70,68
+              DW 66,63,61,59,56,54,51,49,46,44,41,39,36,34,31,29
+              DW 26,23,21,18,16,13,10,8,5,3,0,-3,-5,-8,-10,-13
+              DW -16,-18,-21,-23,-26,-29,-31,-34,-36,-39,-41,-44,-46,-49,-51,-54
+              DW -56,-59,-61,-63,-66,-68,-70,-73,-75,-77,-79,-82,-84,-86,-88,-90
+              DW -92,-94,-96,-98,-100,-102,-104,-106,-108,-110,-111,-113,-115,-117,-118,-120
+              DW -121,-123,-124,-126,-127,-129,-130,-131,-132,-134,-135,-136,-137,-138,-139,-140
+              DW -141,-142,-143,-143,-144,-145,-146,-146,-147,-147,-148,-148,-149,-149,-149,-149
+              DW -150,-150,-150,-150,-150
+
+    SIN_TABLE DW 0,3,5,8,10,13,16,18,21,23,26,29,31,34,36,39
+              DW 41,44,46,49,51,54,56,59,61,63,66,68,70,73,75,77
+              DW 79,82,84,86,88,90,92,94,96,98,100,102,104,106,108,110
+              DW 111,113,115,117,118,120,121,123,124,126,127,129,130,131,132,134
+              DW 135,136,137,138,139,140,141,142,143,143,144,145,146,146,147,147
+              DW 148,148,149,149,149,149,150,150,150,150,150,150,150,150,150,150
+              DW 149,149,149,149,148,148,147,147,146,146,145,144,143,143,142,141
+              DW 140,139,138,137,136,135,134,132,131,130,129,127,126,124,123,121
+              DW 120,118,117,115,113,111,110,108,106,104,102,100,98,96,94,92
+              DW 90,88,86,84,82,79,77,75,73,70,68,66,63,61,59,56
+              DW 54,51,49,46,44,41,39,36,34,31,29,26,23,21,18,16
+              DW 13,10,8,5,3,0
+
+    ; --- Mini-Game Lookup Tables (360-degree sweep perimeter coordinates) ---
+    sweepX LABEL WORD
+        DW 100,103,106,110,113,116,119,122,125,128,131,134
+        DW 137,140,143,146,149,151,154,157,159,162,164,166
+        DW 168,170,172,174,176,178,180,181,183,184,185,186
+        DW 187,188,189,190,191,191,191,192,192,192,192,192
+        DW 191,191,191,190,189,188,187,186,185,184,183,181
+        DW 180,178,176,174,172,170,168,166,164,162,159,157
+        DW 154,151,149,146,143,140,137,134,131,128,125,122
+        DW 119,116,113,110,106,103,100,97,94,90,87,84
+        DW 81,78,75,72,69,66,63,60,57,54,51,49
+        DW 46,43,41,38,36,34,32,30,28,26,24,22
+        DW 20,19,17,16,15,14,13,12,11,10,9,9
+        DW 9,8,8,8,8,8,9,9,9,10,11,12
+        DW 13,14,15,16,17,19,20,22,24,26,28,30
+        DW 32,34,36,38,41,43,46,49,51,54,57,60
+        DW 63,66,69,72,75,78,81,84,87,90,94,97
+    sweepY LABEL WORD
+        DW 8,8,8,9,9,9,10,11,12,13,14,15
+        DW 16,17,19,20,22,24,26,28,30,32,34,36
+        DW 38,41,43,46,49,51,54,57,60,63,66,69
+        DW 72,75,78,81,84,87,90,94,97,100,103,106
+        DW 110,113,116,119,122,125,128,131,134,137,140,143
+        DW 146,149,151,154,157,159,162,164,166,168,170,172
+        DW 174,176,178,180,181,183,184,185,186,187,188,189
+        DW 190,191,191,191,192,192,192,192,192,191,191,191
+        DW 190,189,188,187,186,185,184,183,181,180,178,176
+        DW 174,172,170,168,166,164,162,159,157,154,151,149
+        DW 146,143,140,137,134,131,128,125,122,119,116,113
+        DW 110,106,103,100,97,94,90,87,84,81,78,75
+        DW 72,69,66,63,60,57,54,51,49,46,43,41
+        DW 38,36,34,32,30,28,26,24,22,20,19,17
+        DW 16,15,14,13,12,11,10,9,9,9,8,8
+    hwTab LABEL BYTE                ; Half-width table for fast filled radar disc
+        DB 92,92,92,92,92,92,92,92,92,92,91,91
+        DB 91,91,91,91,91,90,90,90,90,90,89,89
+        DB 89,89,88,88,88,87,87,87,86,86,85,85
+        DB 85,84,84,83,83,82,82,81,81,80,80,79
+        DB 78,78,77,77,76,75,74,74,73,72,71,71
+        DB 70,69,68,67,66,65,64,63,62,61,60,59
+        DB 57,56,55,53,52,50,49,47,45,44,42,40
+        DB 38,35,33,30,27,23,19,14,0
+
+    ; --- Heart Bitmap (11x10 bits for Lives display) ---
+heartBmp DW 01110001110b, 11111011111b, 11111111111b, 11111111111b, 11111111111b
+DW 01111111110b, 00111111100b, 00011111000b, 00001110000b, 00000100000b
+; --- Custom RGB Palette for Mini-Game (22 colors x 3 RGB values) ---
+palTab DB 0,0,0,   0,7,4,    0,14,7,   0,22,11,  0,40,18
+DB 0,10,5,  0,17,8,   0,26,12,  0,36,17,  0,48,23
+DB 22,63,32, 63,12,12, 63,42,42, 63,60,20, 63,63,63
+DB 3,9,6,   0,0,0,    0,0,0,    28,4,4,   63,8,8
+DB 63,40,40, 14,34,22
+; --- Mini-Game State Variables ---
+seed        DW 1234h            ; Seed for random number generator
+score       DW 0                ; Player score
+lives       DB 3                ; Player remaining lives (max 3)
+level       DB 1                ; Current difficulty level
+tSpd        DW 32               ; Target movement speed
+tgX         DW 0, 0, 0          ; X coordinates of the 3 targets
+tgY         DW 0, 0, 0          ; Y coordinates of the 3 targets
+tgType      DB 2, 1, 2          ; Target types: 1 = Friend (Green), 2 = Enemy (Red)
+tgFX        DW 0, 0, 0          ; Fixed-point X (multiplied by 256 for smooth movement)
+tgFY        DW 0, 0, 0          ; Fixed-point Y (multiplied by 256 for smooth movement)
+tgVX        DW 0, 0, 0          ; X velocity vector toward center
+tgVY        DW 0, 0, 0          ; Y velocity vector toward center
+sweepIdx    DW 0                ; Current sweep index (0..179)
+frameCnt    DW 0                ; Frame counter for pulsing target rings
+clickLatch  DB 0                ; Prevents multiple shots from a single mouse click
+mouseX      DW 0                ; Current mouse X
+mouseY      DW 0                ; Current mouse Y
+exT         DB 0                ; Explosion timer
+exX         DW 0                ; Explosion X
+exY         DW 0                ; Explosion Y
+dmgT        DB 0                ; Base damage flash timer
+distV       DW 0                ; Distance to closest enemy
+curZone     DB 0                ; Threat zone: 0 = Safe, 1 = Medium, 2 = High Danger
+lastZone    DB 0FFh             ; Previous threat zone (avoids unnecessary text redraw)
+needPos     DB 1                ; Flag to force HUD position update
+lastPX      DW 0
+lastPY      DW 0
+; --- Smart Game Improvements Variables ---
+gameSndT    DB 0                ; Non-blocking sound timer for mini-game
+spawnTry    DB 0                ; Attempt counter to prevent overlapping targets
+friendHitSI DW 0FFFFh           ; Stores friendly target index if clicked (enemy has priority)
+bestTgtSI   DW 0                ; Index of closest enemy target for HUD tracking
+; --- Shape Drawing Helper Variables ---
+rcX DW 0
+rcY DW 0
+rcW DW 0
+rcH DW 0
+rcC DB 0
+circX DW 0
+circY DW 0
+circR DW 0
+circC DB 0
+curX  DW 0
+curY  DW 0
+circD DW 0
+lx0 DW 0
+ly0 DW 0
+lx1 DW 0
+ly1 DW 0
+lcol DB 0
+lxf DW 0
+lyf DW 0
+lxi DW 0
+lyi DW 0
+lN  DW 0
+hx  DW 0
+hy  DW 0
+hcol DB 0
+numCol DB 0
+; --- Mini-Game Side Panel Text Labels ---
+tTitle   DB 'RADAR DEFENSE$'
+tStatus  DB 'STATUS$'
+tXPos    DB 'X POS$'
+tYPos    DB 'Y POS$'
+tRange   DB 'RANGE$'
+tKm      DB 'KM$'
+tThreat  DB 'THREAT$'
+tScore   DB 'SCORE$'
+tLevel   DB 'LEVEL$'
+tLives   DB 'LIVES$'
+sScan    DB 'SCANNING$'
+sAlert   DB '!! ALERT !!$'
+zLow     DB 'LOW (SAFE)$'
+zMed     DB 'MEDIUM$'
+zHigh    DB 'HIGH DANGER!$'
+hint1    DB 'RED=HIT GRN=SAVE$'
+hint2    DB 'R = RESTART$'
+hint3    DB 'ESC = MENU$'
+gOver    DB '*** GAME OVER ***$'
+gFinal   DB 'FINAL SCORE:$'
+gKeys    DB 'R=RESTART ESC=MENU$'
+; ==========================================================
+; 4. CODE SEGMENT (.CODE)
+; ==========================================================
+.CODE
+; --- Program Entry Point ---
+MAIN PROC FAR
+MOV AX, @DATA               ; Load data segment address into AX
+MOV DS, AX                  ; Initialize DS register
+CLD                         ; Clear direction flag (forward string operations)
+MAIN_MENU_LOOP:
+CALL SHOW_MAIN_MENU         ; Display splash menu and wait for user choice
+CMP AL, '1'                 ; User pressed '1'?
+JE LAUNCH_RADAR_MODE
+CMP AL, '2'                 ; User pressed '2'?
+JE LAUNCH_GAME_MODE
+CMP AL, 27                  ; User pressed ESC (ASCII 27)?
+JE EXIT_DOS_FINAL
+JMP MAIN_MENU_LOOP
+LAUNCH_RADAR_MODE:
+CALL RUN_AIR_DEFENSE_RADAR  ; Start Mode 1: 180-degree interactive radar
+JMP MAIN_MENU_LOOP
+LAUNCH_GAME_MODE:
+CALL RUN_RADAR_MINI_GAME    ; Start Mode 2: Radar defense mini-game
+JMP MAIN_MENU_LOOP
+EXIT_DOS_FINAL:
+CALL STOP_SOUND             ; Make sure PC speaker is turned off
+MOV AX, 0003h               ; Restore standard 80x25 text mode
+INT 10h
+MOV AX, 4C00h               ; Terminate program and return to DOS
+INT 21h
+MAIN ENDP
+; ==========================================================
+; MAIN MENU SCREEN
+; ==========================================================
+SHOW_MAIN_MENU PROC NEAR
+MOV AX, 0003h               ; Set 80x25 text mode & clear screen
+INT 10h
+; Print Title, Subtitle, Team Names, Options, and Controls
+MOV DH, 2
+MOV DL, 24
+MOV BL, 0Ah                 ; Light Green
+LEA SI, SPLASH_TITLE
+CALL PRINT_COLORED_STR
+MOV DH, 4
+MOV DL, 25
+MOV BL, 02h                 ; Green
+LEA SI, SPLASH_SUB
+CALL PRINT_COLORED_STR
+MOV DH, 6
+MOV DL, 18
+MOV BL, 0Bh                 ; Light Cyan
+LEA SI, SPLASH_TEAM
+CALL PRINT_COLORED_STR
+MOV DH, 10
+MOV DL, 16
+MOV BL, 0Eh                 ; Yellow
+LEA SI, SPLASH_OPT1
+CALL PRINT_COLORED_STR
+MOV DH, 12
+MOV DL, 16
+MOV BL, 0Ch                 ; Light Red
+LEA SI, SPLASH_OPT2
+CALL PRINT_COLORED_STR
+MOV DH, 14
+MOV DL, 16
+MOV BL, 07h                 ; Light Gray
+LEA SI, SPLASH_OPT3
+CALL PRINT_COLORED_STR
+MOV DH, 18
+MOV DL, 14
+MOV BL, 0Fh                 ; White
+LEA SI, SPLASH_CTRL1
+CALL PRINT_COLORED_STR
+MOV DH, 20
+MOV DL, 16
+MOV BL, 0Fh                 ; White
+LEA SI, SPLASH_CTRL2
+CALL PRINT_COLORED_STR
+WAIT_MENU_CHOICE:
+MOV AH, 00h                 ; BIOS wait for key press
+INT 16h
+CMP AL, '1'
+JE MENU_CHOSEN
+CMP AL, '2'
+JE MENU_CHOSEN
+CMP AL, 27                  ; ESC key
+JE MENU_CHOSEN
+JMP WAIT_MENU_CHOICE
+MENU_CHOSEN:
+RET
+SHOW_MAIN_MENU ENDP
+; --- Print '$' terminated string at cursor (DH=Row, DL=Col, BL=Color) ---
+PRINT_COLORED_STR PROC NEAR
+MOV AH, 02h                 ; Set cursor position
+XOR BH, BH                  ; Page 0
+INT 10h
+PRINT_NEXT_CHAR:
+LODSB                       ; Load character from [SI] into AL
+CMP AL, '$'                 ; End of string?
+JE DONE_PRINT_STR
+MOV AH, 0Eh                 ; BIOS teletype character output
+INT 10h
+JMP PRINT_NEXT_CHAR
+DONE_PRINT_STR:
+RET
+PRINT_COLORED_STR ENDP
+; ==========================================================
+; MODE 1: 180-DEGREE AIR DEFENSE RADAR SIMULATION
+; ==========================================================
+RUN_AIR_DEFENSE_RADAR PROC NEAR
+MOV AX, 0013h               ; Enter VGA 320x200 256-color graphics mode
+INT 10h
+MOV CURRENT_THEME, 0        ; Reset theme to Green
+MOV IS_PAUSED, 0            ; Start unpaused
+MOV IS_JAMMED, 0            ; Start with no jamming
+MOV M_ACTIVE, 0             ; No active missile
+MOV EXP_TIMER, 0            ; No active explosion
+; Reset all targets so initial 4 start Yellow (Unknown) until sweep beam passes
+MOV CX, MAX_TARGETS
+XOR SI, SI
+INIT_ID_TIMERS:
+MOV T_ID_TIMER[SI], 1       ; 1 sweep pass turns Yellow -> Blue/Red
+MOV T_BLIP[SI], 180
+ADD SI, 2
+LOOP INIT_ID_TIMERS
+MOV AX, 0000h               ; Initialize mouse driver
+INT 33h
+MOV AX, 0001h               ; Show mouse cursor
+INT 33h
+CALL BUILD_RADAR_GRID       ; Pre-draw static radar grid into BG_SEG
+RADAR_LOOP:
+CALL HANDLE_MOUSE           ; Check mouse clicks to spawn targets
+CALL HANDLE_KEYBOARD        ; Check keyboard shortcuts (+, -, P, J, T, C, S, ESC)
+CMP AL, 27                  ; ESC pressed?
+JE EXIT_RADAR_MODE
+CMP IS_PAUSED, 1            ; If paused, skip physics & sweep updates
+JE SKIP_SIMULATION_UPDATE
+CALL COPY_BG_TO_BUFFER      ; Copy static background to virtual buffer
+CALL UPDATE_AND_SCAN_TARGETS; Move targets, verify IFF on sweep, launch missile
+CALL UPDATE_MISSILE_AND_EXP ; Move missile and update explosion timer
+CALL DRAW_TARGETS           ; Draw detected targets (Yellow=Unk, Blue=Frd, Red=Enm)
+CALL DRAW_MISSILE_AND_EXP   ; Draw missile and explosion into virtual buffer
+MOV AX, CURR_ANGLE          ; Draw radar sweep line at current angle
+MOV DRAW_COLOR, 0Ah         ; Bright Green
+CALL DRAW_BEAM_AT_ANGLE
+CMP IS_JAMMED, 1            ; If electronic jamming is active, render noise interference
+JNE NO_JAM_EFFECT
+CALL DRAW_JAMMING_NOISE
+NO_JAM_EFFECT:
+CALL UPDATE_SWEEP_ANGLE     ; Advance sweep angle (0 <-> 180)
+CALL MANAGE_SOUND           ; Decrement sound timer and stop beep when done
+SKIP_SIMULATION_UPDATE:
+MOV AX, 0002h               ; Hide mouse cursor before copying screen to avoid flicker
+INT 33h
+CALL RENDER_FRAME           ; Copy radar area cleanly without wiping top HUD rows
+CALL DRAW_HUD_OVERLAY       ; Draw fixed target table & status overlay
+MOV AX, 0001h               ; Show mouse cursor again
+INT 33h
+JMP RADAR_LOOP
+EXIT_RADAR_MODE:
+CALL STOP_SOUND             ; Turn off speaker before leaving
+MOV AX, 0002h               ; Hide mouse cursor
+INT 33h
+RET
+RUN_AIR_DEFENSE_RADAR ENDP
+; ==========================================================
+; MODE 2: RADAR DEFENSE MINI-GAME
+; ==========================================================
+RUN_RADAR_MINI_GAME PROC NEAR
+MOV AH, 00h                 ; Read system timer ticks
+INT 1Ah
+OR DX, 1                    ; Ensure random seed is never zero
+MOV seed, DX
+MOV AX, 0013h               ; Enter VGA 320x200 graphics mode
+INT 10h
+CALL SET_PALETTE            ; Load custom green/red radar color palette
+MOV AX, 0000h               ; Initialize mouse driver (using custom crosshair cursor)
+INT 33h
+G_NEW_GAME:
+; Reset all game stats and flags
+MOV score, 0
+MOV lives, 3
+MOV level, 1
+MOV tSpd, 32
+MOV sweepIdx, 0
+MOV frameCnt, 0
+MOV clickLatch, 0
+MOV exT, 0
+MOV dmgT, 0
+MOV gameSndT, 0
+MOV lastZone, 0FFh
+MOV needPos, 1
+CALL STOP_SOUND
+CALL DRAW_PANEL             ; Draw right-side control panel UI
+; Reset target positions before spawning to avoid false overlap checks
+MOV tgX[0], 0
+MOV tgX[2], 0
+MOV tgX[4], 0
+; Spawn initial 3 targets on radar perimeter
+MOV SI, 0
+CALL SPAWN_TARGET_SLOT
+MOV SI, 2
+CALL SPAWN_TARGET_SLOT
+MOV SI, 4
+CALL SPAWN_TARGET_SLOT
+CALL UPDATE_STATS           ; Display initial score, level, and hearts
+CALL UPDATE_POS             ; Display closest enemy position and threat level
+G_MAIN_LOOP:
+MOV AH, 01h                 ; Check if a key was pressed (non-blocking)
+INT 16h
+JZ G_NO_KEY
+MOV AH, 00h                 ; Read pressed key
+INT 16h
+CMP AL, 27                  ; ESC -> back to main menu
+JE G_EXIT_TO_MENU
+CMP AL, 'r'                 ; 'r' or 'R' -> restart game
+JE G_NEW_GAME
+CMP AL, 'R'
+JE G_NEW_GAME
+G_NO_KEY:
+MOV AX, 0003h               ; Get mouse position and button state
+INT 33h
+SHR CX, 1                   ; Divide X by 2 to match 320px screen width
+MOV mouseX, CX
+MOV mouseY, DX
+TEST BX, 1                  ; Is Left Mouse Button pressed?
+JNZ G_BTN_DOWN
+MOV clickLatch, 0           ; Reset latch when button is released
+JMP G_DO_UPDATE
+G_BTN_DOWN:
+CMP clickLatch, 1           ; Ignore if button is still held down
+JE G_DO_UPDATE
+MOV clickLatch, 1           ; Lock click until released
+CMP mouseX, 199             ; Ignore clicks outside the 200x200 radar area
+JA G_DO_UPDATE
+; --- Check target hit (with priority given to Enemy over Friend) ---
+MOV friendHitSI, 0FFFFh     ; Reset friendly hit tracker
+XOR SI, SI
+MOV CX, 3                   ; Loop through all 3 targets
+CHECK_HIT_LOOP:
+MOV AX, mouseX
+SUB AX, tgX[SI]             ; Calculate |mouseX - targetX|
+JNS G_HX_OK
+NEG AX
+G_HX_OK:
+CMP AX, 12                  ; Hitbox tolerance = 12 pixels
+JA NEXT_HIT_CHECK
+MOV AX, mouseY
+SUB AX, tgY[SI]             ; Calculate |mouseY - targetY|
+JNS G_HY_OK
+NEG AX
+G_HY_OK:
+CMP AX, 12
+JA NEXT_HIT_CHECK
+; Target is under crosshair: check if Enemy (2) or Friend (1)
+MOV DI, SI
+SHR DI, 1
+CMP tgType[DI], 2
+JE HIT_ENEMY_CONFIRMED      ; Enemy found! Hit it immediately
+MOV friendHitSI, SI         ; Friend found; save index and keep checking for overlapping enemy
+NEXT_HIT_CHECK:
+ADD SI, 2
+LOOP CHECK_HIT_LOOP
+; If no enemy was hit, check if a friendly target was clicked
+CMP friendHitSI, 0FFFFh
+JE G_MISSED_SHOT            ; Clicked empty space -> missed shot penalty
+MOV SI, friendHitSI
+CALL HIT_TARGET_SLOT        ; Penalize for shooting friendly target
+JMP G_DO_UPDATE
+HIT_ENEMY_CONFIRMED:
+CALL HIT_TARGET_SLOT        ; Destroy enemy and award points
+JMP G_DO_UPDATE
+G_MISSED_SHOT:
+DEC lives                   ; Lose 1 life on missed shot
+MOV dmgT, 8                 ; Trigger red damage flash at base
+MOV AX, 2000                ; Low warning tone
+MOV CX, 4
+CALL PLAY_GAME_BEEP
+CALL UPDATE_STATS
+G_DO_UPDATE:
+ADD sweepIdx, 2             ; Rotate sweep beam
+CMP sweepIdx, 180
+JB G_SW_OK
+SUB sweepIdx, 180
+G_SW_OK:
+INC frameCnt                ; Increment frame counter for animations
+; Move all 3 targets toward center
+MOV SI, 0
+CALL MOVE_TARGET_SLOT
+MOV SI, 2
+CALL MOVE_TARGET_SLOT
+MOV SI, 4
+CALL MOVE_TARGET_SLOT
+CMP lives, 0                ; Check Game Over condition
+JLE G_GAME_OVER
+; Update explosion, damage, and non-blocking sound timers
+CMP exT, 0
+JE G_NO_EX
+DEC exT
+G_NO_EX:
+CMP dmgT, 0
+JE G_NO_DMG
+DEC dmgT
+G_NO_DMG:
+CMP gameSndT, 0
+JE G_NO_SND
+DEC gameSndT
+JNZ G_NO_SND
+CALL STOP_SOUND
+G_NO_SND:
+CALL RENDER                 ; Draw game frame into G_BUF
+CALL WAIT_FRAME             ; Sync with monitor refresh rate (VSync)
+CALL BLIT                   ; Copy 200x200 G_BUF to VGA screen
+CALL UPDATE_POS_IF_CHANGED  ; Update HUD with closest enemy info
+JMP G_MAIN_LOOP
+G_GAME_OVER:
+CALL STOP_SOUND
+MOV lives, 0
+CALL RENDER
+CALL BLIT
+CALL UPDATE_STATS
+; Draw Game Over popup box
+RECT 12,68,176,64,0
+RECT 12,68,176,1,11
+RECT 12,131,176,1,11
+RECT 12,68,1,64,11
+RECT 187,68,1,64,11
+TXT gOver,9,5,11
+TXT gFinal,11,5,14
+MOV DH, 11
+MOV DL, 18
+MOV AX, score
+MOV BL, 13
+CALL PRINT_NUM_AT
+TXT gKeys,13,4,10
+G_GO_WAIT:
+MOV AH, 00h                 ; Wait for 'R' to restart or 'ESC' to exit
+INT 16h
+CMP AL, 27
+JE G_EXIT_TO_MENU
+CMP AL, 'r'
+JE G_NEW_GAME
+CMP AL, 'R'
+JE G_NEW_GAME
+JMP G_GO_WAIT
+G_EXIT_TO_MENU:
+CALL STOP_SOUND
+RET
+RUN_RADAR_MINI_GAME ENDP
+; ==========================================================
+; 180-DEGREE RADAR HELPER PROCEDURES
+; ==========================================================
+; --- Draw top/bottom text overlay & Fixed Live Target List (Zero Flicker!) ---
+DRAW_HUD_OVERLAY PROC NEAR
+; 1. Top-Right: Angle & Speed
+MOV AH, 02h
+XOR BH, BH
+MOV DX, 0020h               ; Row 0, Col 32
+INT 10h
+MOV AH, 09h
+LEA DX, HUD_ANG_LBL
+INT 21h
+MOV AX, CURR_ANGLE
+CALL PRINT_NUM_3DIGITS
+MOV AH, 02h
+XOR BH, BH
+MOV DX, 0120h               ; Row 1, Col 32
+INT 10h
+MOV AH, 09h
+LEA DX, HUD_SPD_LBL
+INT 21h
+MOV AX, SWEEP_SPEED
+ADD AL, '0'
+MOV AH, 0Eh
+MOV BL, 0Ah
+INT 10h
+; 2. Top-Left: Fixed Target Identification Table (Always visible, never wiped)
+MOV AH, 02h
+XOR BH, BH
+XOR DX, DX                  ; Row 0, Col 0
+INT 10h
+MOV AH, 09h
+LEA DX, HUD_TBL_HDR         ; "ID TYP ANG DST"
+INT 21h
+MOV CX, MAX_TARGETS
+XOR SI, SI
+MOV BH, 1                   ; Start printing at Row 1
+HUD_LIST_LOOP:
+CMP T_ACTIVE[SI], 1
+JNE NEXT_HUD_ROW
+PUSH CX
+PUSH SI
+PUSH BX
+; Move cursor to (Row=BH, Col=0)
+MOV DH, BH
+XOR DL, DL
+XOR BH, BH
+MOV AH, 02h
+INT 10h
+; Print Target Slot ID (1..8)
+POP BX
+PUSH BX
+MOV AX, SI
+SHR AX, 1
+INC AX
+ADD AL, '0'
+MOV AH, 0Eh
+MOV BL, 0Fh
+INT 10h
+; Print Classification: UNK (Yellow), FRD (Blue), or ENM (Red)
+CMP T_ID_TIMER[SI], 0
+JG HUD_PRINT_UNK
+CMP T_TYPE[SI], 1
+JE HUD_PRINT_FRD
+LEA DX, HUD_ENM_LBL
+JMP DO_PRINT_LBL
+HUD_PRINT_FRD:
+LEA DX, HUD_FRD_LBL
+JMP DO_PRINT_LBL
+HUD_PRINT_UNK:
+LEA DX, HUD_UNK_LBL
+DO_PRINT_LBL:
+MOV AH, 09h
+INT 21h
+; Print Angle (3 digits)
+MOV AX, T_ANGLE[SI]
+CALL PRINT_NUM_3DIGITS
+; Space separator
+MOV AH, 0Eh
+MOV AL, ' '
+INT 10h
+; Print Distance (3 digits)
+MOV AX, T_DIST[SI]
+CALL PRINT_NUM_3DIGITS
+POP BX
+INC BH
+POP SI
+POP CX
+CMP BH, 5                   ; Show up to 4 rows cleanly in top text zone (rows 1..4)
+JAE DONE_HUD_LIST
+NEXT_HUD_ROW:
+ADD SI, 2
+LOOP HUD_LIST_LOOP
+DONE_HUD_LIST:
+; Clear any unused rows below active targets up to row 4
+CLEAR_EMPTY_HUD_ROWS:
+CMP BH, 5
+JAE PRINT_BOTTOM_STATUS
+PUSH BX
+MOV DH, BH
+XOR DL, DL
+XOR BH, BH
+MOV AH, 02h
+INT 10h
+MOV CX, 15
+MOV AX, 0E20h
+CLR_ROW_SPACES:
+INT 10h
+LOOP CLR_ROW_SPACES
+POP BX
+INC BH
+JMP CLEAR_EMPTY_HUD_ROWS
+PRINT_BOTTOM_STATUS:
+; 3. Bottom-Left: System Status (ACTIVE / PAUSED / JAMMED!)
+MOV AH, 02h
+XOR BH, BH
+MOV DX, 1801h               ; Row 24, Col 1
+INT 10h
+CMP IS_PAUSED, 1
+JE SHOW_PAUSED_HUD
+CMP IS_JAMMED, 1
+JE SHOW_JAMMED_HUD
+LEA DX, HUD_RUN_TXT
+JMP PRINT_STATUS_HUD
+SHOW_PAUSED_HUD:
+LEA DX, HUD_PAUSE_TXT
+JMP PRINT_STATUS_HUD
+SHOW_JAMMED_HUD:
+LEA DX, HUD_JAM_TXT
+PRINT_STATUS_HUD:
+MOV AH, 09h
+INT 21h
+; 4. Bottom-Right: Log Saved Indicator
+CMP LOG_MSG_TIMER, 0
+JE DONE_HUD
+DEC LOG_MSG_TIMER
+MOV AH, 02h
+XOR BH, BH
+MOV DX, 1821h
+INT 10h
+MOV AH, 09h
+LEA DX, HUD_LOG_TXT
+INT 21h
+DONE_HUD:
+RET
+DRAW_HUD_OVERLAY ENDP
+; --- Draw electronic jamming static noise across V_BUFFER ---
+DRAW_JAMMING_NOISE PROC NEAR
+PUSH CX
+PUSH DX
+MOV CX, 350                 ; Draw 350 random noise pixels per frame
+JAM_NOISE_LOOP:
+PUSH CX
+CALL RANDOM
+AND AX, 01FFh               ; Random X (0..511)
+CMP AX, 320
+JAE SKIP_JAM_PIX
+MOV CX, AX
+CALL RANDOM
+AND AX, 00FFh               ; Random Y (0..255)
+CMP AX, 185
+JAE SKIP_JAM_PIX
+CMP AX, 40                  ; Keep top HUD area clean
+JB SKIP_JAM_PIX
+MOV DX, AX
+CALL RANDOM
+AND AL, 0Fh                 ; Random bright static color
+OR AL, 08h
+CALL PUT_PIXEL_VBUF
+SKIP_JAM_PIX:
+POP CX
+LOOP JAM_NOISE_LOOP
+POP DX
+POP CX
+RET
+DRAW_JAMMING_NOISE ENDP
+; --- Print number in AX as 3 ASCII digits (e.g., 45 -> "045") ---
+PRINT_NUM_3DIGITS PROC NEAR
+MOV BL, 100
+DIV BL                      ; AL = Hundreds, AH = Remainder
+PUSH AX
+ADD AL, '0'
+MOV AH, 0Eh
+MOV BL, 0Fh
+INT 10h
+POP AX
+MOV AL, AH
+XOR AH, AH
+MOV BL, 10
+DIV BL                      ; AL = Tens, AH = Units
+PUSH AX
+ADD AL, '0'
+MOV AH, 0Eh
+MOV BL, 0Fh
+INT 10h
+POP AX
+MOV AL, AH
+ADD AL, '0'
+MOV AH, 0Eh
+MOV BL, 0Fh
+INT 10h
+RET
+PRINT_NUM_3DIGITS ENDP
+; --- Save active radar targets to LOG.TXT using DOS File I/O (INT 21h) ---
+SAVE_BLACKBOX_LOG PROC NEAR
+MOV AH, 3Dh                 ; DOS open existing file
+MOV AL, 02h                 ; Read/Write mode
+LEA DX, LOG_FILENAME
+INT 21h
+JNC FILE_OPENED_OK          ; Jump if file exists
+MOV AH, 3Ch                 ; DOS create new file if it doesn't exist
+XOR CX, CX                  ; Normal file attribute
+LEA DX, LOG_FILENAME
+INT 21h
+JC LOG_ERROR
+FILE_OPENED_OK:
+MOV LOG_HANDLE, AX          ; Save file handle
+MOV AH, 42h                 ; DOS move file pointer (LSEEK)
+MOV BX, LOG_HANDLE
+XOR CX, CX
+XOR DX, DX
+MOV AL, 02h                 ; Mode 2 = Move to end of file (Append)
+INT 21h
+MOV AH, 40h                 ; DOS write to file
+MOV BX, LOG_HANDLE
+MOV CX, 26                  ; Length of header
+LEA DX, LOG_HEADER
+INT 21h
+MOV CX, MAX_TARGETS
+XOR SI, SI
+LOG_TARGETS_LOOP:
+CMP T_ACTIVE[SI], 1         ; Only log active targets
+JNE NEXT_LOG_TARGET
+PUSH CX
+PUSH SI
+CMP T_TYPE[SI], 1
+JE WRITE_FRIEND_LBL
+LEA DX, LOG_ENEMY_STR       ; Write "ENEMY  | ANG:"
+JMP DO_WRITE_TYPE
+WRITE_FRIEND_LBL:
+LEA DX, LOG_FRIEND_STR      ; Write "FRIEND | ANG:"
+DO_WRITE_TYPE:
+MOV AH, 40h
+MOV BX, LOG_HANDLE
+MOV CX, 13
+INT 21h
+POP SI
+PUSH SI
+MOV AX, T_ANGLE[SI]
+CALL FORMAT_NUM_TO_BUF      ; Convert angle to 3 ASCII chars
+MOV AH, 40h
+MOV BX, LOG_HANDLE
+MOV CX, 3
+LEA DX, NUM_BUF
+INT 21h
+MOV AH, 40h                 ; Write " | DIST:"
+MOV BX, LOG_HANDLE
+MOV CX, 8
+LEA DX, LOG_DIST_STR
+INT 21h
+POP SI
+PUSH SI
+MOV AX, T_DIST[SI]
+CALL FORMAT_NUM_TO_BUF      ; Convert distance to 3 ASCII chars
+MOV AH, 40h
+MOV BX, LOG_HANDLE
+MOV CX, 3
+LEA DX, NUM_BUF
+INT 21h
+MOV AH, 40h                 ; Write newline (CR+LF)
+MOV BX, LOG_HANDLE
+MOV CX, 2
+LEA DX, LOG_NEWLINE
+INT 21h
+POP SI
+POP CX
+NEXT_LOG_TARGET:
+ADD SI, 2
+LOOP LOG_TARGETS_LOOP
+MOV AH, 3Eh                 ; DOS close file (flushes data to disk)
+MOV BX, LOG_HANDLE
+INT 21h
+MOV LOG_MSG_TIMER, 60       ; Display "SAVED!" on screen for 60 frames
+LOG_ERROR:
+RET
+SAVE_BLACKBOX_LOG ENDP
+; --- Convert AX (0..255) into 3 ASCII characters inside NUM_BUF ---
+FORMAT_NUM_TO_BUF PROC NEAR
+MOV BL, 100
+DIV BL
+ADD AL, '0'
+MOV NUM_BUF[0], AL
+MOV AL, AH
+XOR AH, AH
+MOV BL, 10
+DIV BL
+ADD AL, '0'
+MOV NUM_BUF[1], AL
+ADD AH, '0'
+MOV NUM_BUF[2], AH
+RET
+FORMAT_NUM_TO_BUF ENDP
+; --- Handle keyboard controls in 180-degree radar mode ---
+HANDLE_KEYBOARD PROC NEAR
+MOV AH, 01h                 ; Check keyboard buffer status
+INT 16h
+JZ NO_KEY_PRESSED
+MOV AH, 00h                 ; Read character into AL
+INT 16h
+CMP AL, 27                  ; ESC -> exit radar
+JE KEY_DONE
+CMP AL, '+'                 ; '+' or '=' -> increase sweep speed
+JE SPEED_UP
+CMP AL, '='
+JE SPEED_UP
+JMP CHECK_SPEED_DOWN
+SPEED_UP:
+CMP SWEEP_SPEED, 5
+JGE KEY_DONE
+INC SWEEP_SPEED
+JMP KEY_DONE
+CHECK_SPEED_DOWN:
+CMP AL, '-'                 ; '-' -> decrease sweep speed
+JNE CHECK_PAUSE
+CMP SWEEP_SPEED, 1
+JLE KEY_DONE
+DEC SWEEP_SPEED
+JMP KEY_DONE
+CHECK_PAUSE:
+CMP AL, 'p'                 ; 'P' -> toggle pause state
+JE TOGGLE_PAUSE
+CMP AL, 'P'
+JE TOGGLE_PAUSE
+JMP CHECK_JAM
+TOGGLE_PAUSE:
+XOR IS_PAUSED, 1
+JMP KEY_DONE
+CHECK_JAM:
+CMP AL, 'j'                 ; 'J' -> toggle electronic jamming
+JE TOGGLE_JAM
+CMP AL, 'J'
+JE TOGGLE_JAM
+JMP CHECK_THEME
+TOGGLE_JAM:
+XOR IS_JAMMED, 1
+MOV BX, 3500
+MOV CX, 6
+CALL PLAY_BEEP
+JMP KEY_DONE
+CHECK_THEME:
+CMP AL, 't'                 ; 'T' -> cycle color themes (0 -> 1 -> 2 -> 0)
+JE NEXT_THEME
+CMP AL, 'T'
+JE NEXT_THEME
+JMP CHECK_CLEAR
+NEXT_THEME:
+INC CURRENT_THEME
+CMP CURRENT_THEME, 3
+JL APPLY_THEME
+MOV CURRENT_THEME, 0
+APPLY_THEME:
+CALL SET_RADAR_THEME
+JMP KEY_DONE
+CHECK_CLEAR:
+CMP AL, 'c'                 ; 'C' -> clear all targets and missiles
+JE CLEAR_TARGETS
+CMP AL, 'C'
+JE CLEAR_TARGETS
+JMP CHECK_SAVE_LOG
+CLEAR_TARGETS:
+MOV CX, MAX_TARGETS
+XOR SI, SI
+CLR_T_LOOP:
+MOV T_ACTIVE[SI], 0
+ADD SI, 2
+LOOP CLR_T_LOOP
+MOV M_ACTIVE, 0
+JMP KEY_DONE
+CHECK_SAVE_LOG:
+CMP AL, 's'                 ; 'S' -> save snapshot to LOG.TXT
+JE DO_SAVE_LOG
+CMP AL, 'S'
+JE DO_SAVE_LOG
+JMP KEY_DONE
+DO_SAVE_LOG:
+CALL SAVE_BLACKBOX_LOG
+KEY_DONE:
+RET
+NO_KEY_PRESSED:
+XOR AL, AL
+RET
+HANDLE_KEYBOARD ENDP
+; --- Handle mouse clicks to spawn Enemy (Left) or Friend (Right) targets ---
+HANDLE_MOUSE PROC NEAR
+CMP MOUSE_COOLDOWN, 0
+JE CHECK_MOUSE_BTN
+DEC MOUSE_COOLDOWN
+RET
+CHECK_MOUSE_BTN:
+MOV AX, 0003h               ; Get mouse state (BX=Buttons, CX=X*2, DX=Y)
+INT 33h
+TEST BX, 3                  ; Check Left (1) or Right (2) button
+JZ NO_MOUSE_CLICK
+TEST BX, 1
+JZ RIGHT_CLICK_FRIEND
+MOV M_CLICK_TYPE, 2         ; Left click -> Enemy (2)
+JMP PROCESS_CLICK_POS
+RIGHT_CLICK_FRIEND:
+MOV M_CLICK_TYPE, 1         ; Right click -> Friend (1)
+PROCESS_CLICK_POS:
+SHR CX, 1                   ; Scale X from 0..639 to 0..319
+CMP DX, 175                 ; Ignore clicks below radar base line
+JG NO_MOUSE_CLICK
+MOV M_CLICK_X, CX
+MOV M_CLICK_Y, DX
+CALL SPAWN_TARGET_AT_XY
+MOV MOUSE_COOLDOWN, 15      ; Set cooldown frames
+NO_MOUSE_CLICK:
+RET
+HANDLE_MOUSE ENDP
+; --- Convert clicked (X, Y) into polar coordinates (Distance & Angle) ---
+SPAWN_TARGET_AT_XY PROC NEAR
+MOV CX, MAX_TARGETS
+XOR SI, SI
+FIND_SLOT_LOOP:
+CMP T_ACTIVE[SI], 0         ; Find an empty target slot
+JE FOUND_EMPTY_SLOT
+ADD SI, 2
+LOOP FIND_SLOT_LOOP
+RET
+FOUND_EMPTY_SLOT:
+MOV AX, M_CLICK_X
+SUB AX, CENTER_X
+MOV L_DX, AX                ; dX = ClickX - CenterX
+MOV AX, CENTER_Y
+SUB AX, M_CLICK_Y
+MOV L_DY, AX                ; dY = CenterY - ClickY
+; Fast distance approximation: max(|dX|, |dY|) + min(|dX|, |dY|) / 2
+MOV AX, L_DX
+CMP AX, 0
+JGE ABS_DX_OK
+NEG AX
+ABS_DX_OK:
+MOV BX, L_DY
+CMP AX, BX
+JGE DX_IS_MAX
+SHR AX, 1
+ADD AX, BX
+JMP CHECK_MAX_RADIUS
+DX_IS_MAX:
+SHR BX, 1
+ADD AX, BX
+CHECK_MAX_RADIUS:
+CMP AX, 148                 ; Must be inside outer radar ring (radius 150)
+JG ABORT_SPAWN
+CMP AX, 15                  ; Must not be too close to center
+JL ABORT_SPAWN
+MOV T_DIST[SI], AX
+; Search angles 0..180 to find the angle that minimizes |cos(a)*dY - sin(a)*dX|
+XOR DI, DI
+MOV BX, 0FFFFh              ; Best error so far
+MOV L_ERR, 90               ; Best matching angle
+ANGLE_SEARCH_LOOP:
+PUSH DI
+SHL DI, 1
+MOV AX, COS_TABLE[DI]
+IMUL L_DY
+MOV CX, AX
+MOV AX, SIN_TABLE[DI]
+IMUL L_DX
+SUB CX, AX
+JGE DIFF_POS
+NEG CX
+DIFF_POS:
+CMP CX, BX
+JAE NEXT_ANGLE_SEARCH
+MOV BX, CX
+POP DI
+MOV L_ERR, DI
+PUSH DI
+NEXT_ANGLE_SEARCH:
+POP DI
+INC DI
+CMP DI, 180
+JLE ANGLE_SEARCH_LOOP
+; Activate target as UNKNOWN (Yellow) first until sweep beam passes over it!
+MOV T_ACTIVE[SI], 1
+MOV AX, L_ERR
+MOV T_ANGLE[SI], AX
+MOV AX, M_CLICK_TYPE
+MOV T_TYPE[SI], AX
+MOV T_ID_TIMER[SI], 1       ; Starts Yellow until sweep beam passes over it
+MOV T_BLIP[SI], 180
+ABORT_SPAWN:
+RET
+SPAWN_TARGET_AT_XY ENDP
+; --- Change VGA DAC Palette colors directly via hardware ports 03C8h/03C9h ---
+SET_RADAR_THEME PROC NEAR
+CMP CURRENT_THEME, 0
+JE THEME_GREEN
+CMP CURRENT_THEME, 1
+JE THEME_CYAN
+; Theme 2: Amber / Orange
+MOV DX, 03C8h               ; VGA DAC Write Index port
+MOV AL, 02h                 ; Color 2 (Grid lines)
+OUT DX, AL
+INC DX                      ; VGA DAC Data port (03C9h)
+MOV AL, 30                  ; Red (0..63)
+OUT DX, AL
+MOV AL, 12                  ; Green (0..63)
+OUT DX, AL
+MOV AL, 0                   ; Blue (0..63)
+OUT DX, AL
+MOV DX, 03C8h
+MOV AL, 0Ah                 ; Color 10 (Sweep beam)
+OUT DX, AL
+INC DX
+MOV AL, 63
+OUT DX, AL
+MOV AL, 35
+OUT DX, AL
+MOV AL, 0
+OUT DX, AL
+RET
+THEME_CYAN:
+; Theme 1: Cyan / Blue
+MOV DX, 03C8h
+MOV AL, 02h
+OUT DX, AL
+INC DX
+MOV AL, 0
+OUT DX, AL
+MOV AL, 22
+OUT DX, AL
+MOV AL, 32
+OUT DX, AL
+MOV DX, 03C8h
+MOV AL, 0Ah
+OUT DX, AL
+INC DX
+MOV AL, 15
+OUT DX, AL
+MOV AL, 63
+OUT DX, AL
+MOV AL, 63
+OUT DX, AL
+RET
+THEME_GREEN:
+; Theme 0: Classic Military Green
+MOV DX, 03C8h
+MOV AL, 02h
+OUT DX, AL
+INC DX
+MOV AL, 0
+OUT DX, AL
+MOV AL, 32
+OUT DX, AL
+MOV AL, 0
+OUT DX, AL
+MOV DX, 03C8h
+MOV AL, 0Ah
+OUT DX, AL
+INC DX
+MOV AL, 15
+OUT DX, AL
+MOV AL, 63
+OUT DX, AL
+MOV AL, 15
+OUT DX, AL
+RET
+SET_RADAR_THEME ENDP
+; --- Move sweep angle back and forth between 0 and 180 degrees ---
+UPDATE_SWEEP_ANGLE PROC NEAR
+MOV AX, SWEEP_SPEED
+IMUL SWEEP_DIR
+ADD AX, CURR_ANGLE
+CMP AX, 180
+JL CHECK_ZERO
+MOV AX, 180                 ; Reached left limit -> reverse direction
+MOV SWEEP_DIR, -1
+JMP SAVE_ANGLE
+CHECK_ZERO:
+CMP AX, 0
+JG SAVE_ANGLE
+MOV AX, 0                   ; Reached right limit -> reverse direction
+MOV SWEEP_DIR, 1
+SAVE_ANGLE:
+MOV CURR_ANGLE, AX
+RET
+UPDATE_SWEEP_ANGLE ENDP
+; --- Scan targets with sweep beam: turn Yellow -> Friend/Enemy upon sweep pass ---
+UPDATE_AND_SCAN_TARGETS PROC NEAR
+INC MOVE_TIMER
+MOV CX, MAX_TARGETS
+XOR SI, SI
+TARGET_SCAN_LOOP:
+CMP T_ACTIVE[SI], 1
+JNE NEXT_TARGET_SCAN
+; Check if sweep beam angle is close to target angle
+MOV AX, CURR_ANGLE
+SUB AX, T_ANGLE[SI]
+JGE ABS_DIFF_OK
+NEG AX
+ABS_DIFF_OK:
+MOV BX, SWEEP_SPEED
+ADD BX, 2
+CMP AX, BX
+JG NO_DETECTION
+; --- Sweep beam just passed over this target! ---
+MOV T_BLIP[SI], 180
+; If Jammed, radar cannot verify IFF or lock missiles
+CMP IS_JAMMED, 1
+JE NO_DETECTION
+; If target is still Yellow (Unknown), verify it NOW when beam sweeps over it!
+CMP T_ID_TIMER[SI], 0
+JE CHECK_ENEMY_LOCK
+DEC T_ID_TIMER[SI]
+JNZ NO_DETECTION
+MOV BX, 800                 ; Confirmation ping sound when identified!
+MOV CX, 2
+CALL PLAY_BEEP
+JMP NO_DETECTION
+CHECK_ENEMY_LOCK:
+CMP T_TYPE[SI], 2           ; Is it confirmed Enemy?
+JNE NO_DETECTION
+CMP T_DIST[SI], 50          ; Inside red danger zone (radius < 50)?
+JGE NO_DETECTION
+CMP M_ACTIVE, 0             ; Is missile launcher ready?
+JNE NO_DETECTION
+; Launch interceptor missile!
+MOV M_ACTIVE, 1
+MOV M_TARGET_ID, SI
+MOV AX, T_ANGLE[SI]
+MOV M_ANGLE, AX
+MOV M_DIST, 5
+MOV BX, 1193
+MOV CX, 12
+CALL PLAY_BEEP
+NO_DETECTION:
+CMP T_BLIP[SI], 0
+JE CHECK_TARGET_MOVE
+DEC T_BLIP[SI]
+CHECK_TARGET_MOVE:
+CMP MOVE_TIMER, 12          ; Move targets inward every 12 frames
+JL NEXT_TARGET_SCAN
+DEC T_DIST[SI]
+CMP T_DIST[SI], 12          ; If target reaches center, respawn at outer edge as Unknown
+JG NEXT_TARGET_SCAN
+MOV T_DIST[SI], 145
+MOV T_ID_TIMER[SI], 1       ; Reset to Yellow Unknown on respawn
+NEXT_TARGET_SCAN:
+ADD SI, 2
+LOOP TARGET_SCAN_LOOP
+CMP MOVE_TIMER, 12
+JL DONE_SCAN
+MOV MOVE_TIMER, 0
+DONE_SCAN:
+RET
+UPDATE_AND_SCAN_TARGETS ENDP
+; --- Move interceptor missile toward locked target and trigger explosion ---
+UPDATE_MISSILE_AND_EXP PROC NEAR
+CMP EXP_TIMER, 0
+JE CHECK_MISSILE_MOVE
+DEC EXP_TIMER
+CHECK_MISSILE_MOVE:
+CMP M_ACTIVE, 1
+JNE DONE_MISSILE
+MOV SI, M_TARGET_ID
+CMP T_ACTIVE[SI], 1         ; Check if target still exists
+JE MOVE_MISSILE_FORWARD
+MOV M_ACTIVE, 0
+JMP DONE_MISSILE
+MOVE_MISSILE_FORWARD:
+MOV AX, T_ANGLE[SI]
+MOV M_ANGLE, AX
+ADD M_DIST, 4               ; Missile moves outward at 4px/frame
+MOV AX, M_DIST
+CMP AX, T_DIST[SI]          ; Reached target?
+JL DONE_MISSILE
+; Target destroyed!
+MOV M_ACTIVE, 0
+MOV T_ACTIVE[SI], 0
+; Calculate explosion (X, Y) coordinates
+MOV DI, T_ANGLE[SI]
+SHL DI, 1
+MOV AX, COS_TABLE[DI]
+IMUL T_DIST[SI]
+MOV BX, 150
+IDIV BX
+ADD AX, CENTER_X
+MOV EXP_X, AX
+MOV AX, SIN_TABLE[DI]
+IMUL T_DIST[SI]
+MOV BX, 150
+IDIV BX
+MOV BX, CENTER_Y
+SUB BX, AX
+MOV EXP_Y, BX
+MOV EXP_TIMER, 15           ; Show explosion for 15 frames
+MOV BX, 4770                ; Low explosion sound frequency
+MOV CX, 15
+CALL PLAY_BEEP
+DONE_MISSILE:
+RET
+UPDATE_MISSILE_AND_EXP ENDP
+; --- Draw white missile blip and yellow/red explosion sparks ---
+DRAW_MISSILE_AND_EXP PROC NEAR
+CMP M_ACTIVE, 1
+JNE DRAW_EXPLOSION_CHECK
+MOV DI, M_ANGLE
+SHL DI, 1
+MOV AX, COS_TABLE[DI]
+IMUL M_DIST
+MOV BX, 150
+IDIV BX
+ADD AX, CENTER_X
+MOV L_X1, AX
+MOV AX, SIN_TABLE[DI]
+IMUL M_DIST
+MOV BX, 150
+IDIV BX
+MOV BX, CENTER_Y
+SUB BX, AX
+MOV L_Y1, BX
+MOV DRAW_COLOR, 0Fh         ; Bright White missile
+CALL DRAW_BLIP_BOX
+DRAW_EXPLOSION_CHECK:
+CMP EXP_TIMER, 0
+JE DONE_DRAW_ME
+MOV AX, EXP_X
+MOV L_X1, AX
+MOV AX, EXP_Y
+MOV L_Y1, AX
+MOV DRAW_COLOR, 0Eh         ; Yellow explosion center
+CALL DRAW_BLIP_BOX
+; Draw 4 red outer sparks
+MOV AL, 0Ch
+MOV CX, EXP_X
+SUB CX, 4
+MOV DX, EXP_Y
+CALL PUT_PIXEL_VBUF
+ADD CX, 8
+CALL PUT_PIXEL_VBUF
+MOV CX, EXP_X
+MOV DX, EXP_Y
+SUB DX, 4
+CALL PUT_PIXEL_VBUF
+ADD DX, 8
+CALL PUT_PIXEL_VBUF
+DONE_DRAW_ME:
+RET
+DRAW_MISSILE_AND_EXP ENDP
+; --- Start PC Speaker sound via PIT ports 43h, 42h, and 61h ---
+PLAY_BEEP PROC NEAR
+MOV SOUND_TIMER, CX         ; Set duration in frames
+MOV AL, 10110110b           ; PIT Channel 2 square wave mode
+OUT 43h, AL
+MOV AX, BX                  ; Frequency divisor
+OUT 42h, AL                 ; Low byte
+MOV AL, AH
+OUT 42h, AL                 ; High byte
+IN AL, 61h                  ; Read speaker control port
+OR AL, 00000011b            ; Enable speaker bits 0 and 1
+OUT 61h, AL
+RET
+PLAY_BEEP ENDP
+; --- Decrement sound timer each frame and turn off speaker when 0 ---
+MANAGE_SOUND PROC NEAR
+CMP SOUND_TIMER, 0
+JE SOUND_OFF_CHECK
+DEC SOUND_TIMER
+JNZ SOUND_KEEP
+CALL STOP_SOUND
+SOUND_OFF_CHECK:
+SOUND_KEEP:
+RET
+MANAGE_SOUND ENDP
+; --- Mute PC Speaker ---
+STOP_SOUND PROC NEAR
+IN AL, 61h
+AND AL, 11111100b           ; Clear bits 0 and 1 to turn off speaker
+OUT 61h, AL
+RET
+STOP_SOUND ENDP
+; --- Draw all active targets (Yellow = Unknown, Red = Enemy, Blue = Friend) ---
+DRAW_TARGETS PROC NEAR
+MOV CX, MAX_TARGETS
+XOR SI, SI
+DRAW_T_LOOP:
+CMP T_ACTIVE[SI], 1
+JNE NEXT_DRAW_T
+CMP T_ID_TIMER[SI], 0       ; Still waiting for sweep beam to identify?
+JG SET_UNKNOWN_COLOR
+CMP T_TYPE[SI], 1
+JE SET_FRIEND_COLOR
+MOV DRAW_COLOR, 0Ch         ; Light Red (Confirmed Enemy)
+JMP CALC_TARGET_POS
+SET_FRIEND_COLOR:
+MOV DRAW_COLOR, 09h         ; Light Blue (Confirmed Friend)
+JMP CALC_TARGET_POS
+SET_UNKNOWN_COLOR:
+MOV DRAW_COLOR, 0Eh         ; Yellow (Unverified / Unknown)
+CALC_TARGET_POS:
+MOV DI, T_ANGLE[SI]
+SHL DI, 1
+MOV AX, COS_TABLE[DI]
+IMUL T_DIST[SI]
+MOV BX, 150
+IDIV BX
+ADD AX, CENTER_X
+MOV L_X1, AX
+MOV AX, SIN_TABLE[DI]
+IMUL T_DIST[SI]
+MOV BX, 150
+IDIV BX
+MOV BX, CENTER_Y
+SUB BX, AX
+MOV L_Y1, BX
+PUSH CX
+PUSH SI
+CALL DRAW_BLIP_BOX
+POP SI
+POP CX
+NEXT_DRAW_T:
+ADD SI, 2
+LOOP DRAW_T_LOOP
+RET
+DRAW_TARGETS ENDP
+; --- Draw a 3x3 pixel square around (L_X1, L_Y1) ---
+DRAW_BLIP_BOX PROC NEAR
+MOV AL, DRAW_COLOR
+MOV CX, L_X1
+DEC CX
+MOV DX, L_Y1
+DEC DX
+CALL PUT_PIXEL_VBUF
+INC CX
+CALL PUT_PIXEL_VBUF
+INC CX
+CALL PUT_PIXEL_VBUF
+MOV CX, L_X1
+DEC CX
+INC DX
+CALL PUT_PIXEL_VBUF
+INC CX
+CALL PUT_PIXEL_VBUF
+INC CX
+CALL PUT_PIXEL_VBUF
+MOV CX, L_X1
+DEC CX
+INC DX
+CALL PUT_PIXEL_VBUF
+INC CX
+CALL PUT_PIXEL_VBUF
+INC CX
+CALL PUT_PIXEL_VBUF
+RET
+DRAW_BLIP_BOX ENDP
+; --- Draw radar sweep line from center to angle AX ---
+DRAW_BEAM_AT_ANGLE PROC NEAR
+CMP AX, 0
+JL SKIP_BEAM
+CMP AX, 180
+JG SKIP_BEAM
+MOV SI, AX
+SHL SI, 1
+MOV BX, CENTER_X
+ADD BX, COS_TABLE[SI]
+MOV L_X2, BX
+MOV BX, CENTER_Y
+SUB BX, SIN_TABLE[SI]
+MOV L_Y2, BX
+MOV AX, CENTER_X
+MOV L_X1, AX
+MOV AX, CENTER_Y
+MOV L_Y1, AX
+CALL DRAW_LINE_VBUF
+SKIP_BEAM:
+RET
+DRAW_BEAM_AT_ANGLE ENDP
+; --- Bresenham Line Algorithm (draws into V_BUFFER) ---
+DRAW_LINE_VBUF PROC NEAR
+MOV AX, L_X2
+SUB AX, L_X1
+JGE V_DX_POS
+NEG AX
+MOV L_SX, -1
+JMP V_SET_DX
+V_DX_POS:
+MOV L_SX, 1
+V_SET_DX:
+MOV L_DX, AX
+MOV AX, L_Y2
+SUB AX, L_Y1
+JGE V_DY_POS
+NEG AX
+MOV L_SY, -1
+JMP V_SET_DY
+V_DY_POS:
+MOV L_SY, 1
+V_SET_DY:
+MOV L_DY, AX
+MOV AX, L_DX
+SUB AX, L_DY
+MOV L_ERR, AX
+V_LINE_LOOP:
+MOV CX, L_X1
+MOV DX, L_Y1
+MOV AL, DRAW_COLOR
+CALL PUT_PIXEL_VBUF
+MOV AX, L_X1
+CMP AX, L_X2
+JNE V_CONTINUE_LINE
+MOV AX, L_Y1
+CMP AX, L_Y2
+JE V_LINE_DONE
+V_CONTINUE_LINE:
+MOV BX, L_ERR
+SHL BX, 1
+MOV AX, L_DY
+NEG AX
+CMP BX, AX
+JLE V_CHECK_Y
+MOV AX, L_DY
+SUB L_ERR, AX
+MOV AX, L_SX
+ADD L_X1, AX
+V_CHECK_Y:
+CMP BX, L_DX
+JGE V_LINE_LOOP
+MOV AX, L_DX
+ADD L_ERR, AX
+MOV AX, L_SY
+ADD L_Y1, AX
+JMP V_LINE_LOOP
+V_LINE_DONE:
+RET
+DRAW_LINE_VBUF ENDP
+; --- Plot pixel (CX=X, DX=Y, AL=Color) into V_BUFFER using Y*320 + X ---
+PUT_PIXEL_VBUF PROC NEAR
+CMP CX, 320
+JAE SKIP_VBUF
+CMP DX, 200
+JAE SKIP_VBUF
+PUSH ES
+PUSH DI
+PUSH BX
+MOV BX, BUFFER_SEG
+MOV ES, BX
+MOV DI, DX
+SHL DI, 8                   ; DI = Y * 256
+MOV BX, DX
+SHL BX, 6                   ; BX = Y * 64
+ADD DI, BX                  ; DI = Y * 320
+ADD DI, CX                  ; DI = Y * 320 + X
+MOV ES:[DI], AL
+POP BX
+POP DI
+POP ES
+SKIP_VBUF:
+RET
+PUT_PIXEL_VBUF ENDP
+; --- Pre-draw static radar semicircles and angle grid lines into BG_SEG ---
+BUILD_RADAR_GRID PROC NEAR
+MOV DRAW_COLOR, 04h         ; Red inner danger zone (radius 50)
+MOV C_RADIUS, 50
+CALL DRAW_SEMICIRCLE
+MOV DRAW_COLOR, 02h         ; Green middle & outer rings (radius 100 & 150)
+MOV C_RADIUS, 100
+CALL DRAW_SEMICIRCLE
+MOV C_RADIUS, 150
+CALL DRAW_SEMICIRCLE
+; Draw base line (0-180 deg) and radial lines (90, 45, 135 deg)
+MOV L_X1, 10
+MOV L_Y1, 180
+MOV L_X2, 310
+MOV L_Y2, 180
+CALL DRAW_LINE_BG
+MOV L_X1, 160
+MOV L_Y1, 180
+MOV L_X2, 160
+MOV L_Y2, 30
+CALL DRAW_LINE_BG
+MOV L_X1, 160
+MOV L_Y1, 180
+MOV L_X2, 266
+MOV L_Y2, 74
+CALL DRAW_LINE_BG
+MOV L_X1, 160
+MOV L_Y1, 180
+MOV L_X2, 54
+MOV L_Y2, 74
+CALL DRAW_LINE_BG
+RET
+BUILD_RADAR_GRID ENDP
+; --- Bresenham Semicircle Algorithm (upper half only) ---
+DRAW_SEMICIRCLE PROC NEAR
+MOV C_X, 0
+MOV AX, C_RADIUS
+MOV C_Y, AX
+MOV AX, 3
+MOV BX, C_RADIUS
+SHL BX, 1
+SUB AX, BX
+MOV C_D, AX
+CIRCLE_LOOP:
+MOV AX, C_X
+CMP AX, C_Y
+JG CIRCLE_DONE
+; Plot 4 symmetric octants in upper half
+MOV CX, CENTER_X
+ADD CX, C_X
+MOV DX, CENTER_Y
+SUB DX, C_Y
+CALL PUT_PIXEL_BG
+MOV CX, CENTER_X
+SUB CX, C_X
+MOV DX, CENTER_Y
+SUB DX, C_Y
+CALL PUT_PIXEL_BG
+MOV CX, CENTER_X
+ADD CX, C_Y
+MOV DX, CENTER_Y
+SUB DX, C_X
+CALL PUT_PIXEL_BG
+MOV CX, CENTER_X
+SUB CX, C_Y
+MOV DX, CENTER_Y
+SUB DX, C_X
+CALL PUT_PIXEL_BG
+INC C_X
+CMP C_D, 0
+JLE D_NEG
+DEC C_Y
+MOV AX, C_X
+SUB AX, C_Y
+SHL AX, 2
+ADD AX, 10
+ADD C_D, AX
+JMP CIRCLE_LOOP
+D_NEG:
+MOV AX, C_X
+SHL AX, 2
+ADD AX, 6
+ADD C_D, AX
+JMP CIRCLE_LOOP
+CIRCLE_DONE:
+RET
+DRAW_SEMICIRCLE ENDP
+; --- Bresenham Line Algorithm (draws into static BG_BUFFER) ---
+DRAW_LINE_BG PROC NEAR
+MOV AX, L_X2
+SUB AX, L_X1
+JGE DX_POS
+NEG AX
+MOV L_SX, -1
+JMP SET_DX
+DX_POS:
+MOV L_SX, 1
+SET_DX:
+MOV L_DX, AX
+MOV AX, L_Y2
+SUB AX, L_Y1
+JGE DY_POS
+NEG AX
+MOV L_SY, -1
+JMP SET_DY
+DY_POS:
+MOV L_SY, 1
+SET_DY:
+MOV L_DY, AX
+MOV AX, L_DX
+SUB AX, L_DY
+MOV L_ERR, AX
+LINE_LOOP:
+MOV CX, L_X1
+MOV DX, L_Y1
+CALL PUT_PIXEL_BG
+MOV AX, L_X1
+CMP AX, L_X2
+JNE CONTINUE_LINE
+MOV AX, L_Y1
+CMP AX, L_Y2
+JE LINE_DONE
+CONTINUE_LINE:
+MOV BX, L_ERR
+SHL BX, 1
+MOV AX, L_DY
+NEG AX
+CMP BX, AX
+JLE CHECK_Y
+MOV AX, L_DY
+SUB L_ERR, AX
+MOV AX, L_SX
+ADD L_X1, AX
+CHECK_Y:
+CMP BX, L_DX
+JGE LINE_LOOP
+MOV AX, L_DX
+ADD L_ERR, AX
+MOV AX, L_SY
+ADD L_Y1, AX
+JMP LINE_LOOP
+LINE_DONE:
+RET
+DRAW_LINE_BG ENDP
+; --- Plot pixel into static BG_BUFFER ---
+PUT_PIXEL_BG PROC NEAR
+CMP CX, 320
+JAE SKIP_BG
+CMP DX, 200
+JAE SKIP_BG
+PUSH ES
+PUSH DI
+PUSH BX
+MOV BX, BG_SEG
+MOV ES, BX
+MOV DI, DX
+SHL DI, 8
+MOV BX, DX
+SHL BX, 6
+ADD DI, BX
+ADD DI, CX
+MOV AL, DRAW_COLOR
+MOV ES:[DI], AL
+POP BX
+POP DI
+POP ES
+SKIP_BG:
+RET
+PUT_PIXEL_BG ENDP
+; --- Fast copy static BG_BUFFER to V_BUFFER using 32-bit REP MOVSD ---
+COPY_BG_TO_BUFFER PROC NEAR
+PUSH DS
+PUSH ES
+PUSH SI
+PUSH DI
+PUSH CX
+MOV AX, BG_SEG
+MOV DS, AX
+XOR SI, SI
+MOV AX, BUFFER_SEG
+MOV ES, AX
+XOR DI, DI
+MOV CX, 16000               ; 16000 dwords * 4 bytes = 64000 bytes
+CLD
+REP MOVSD
+POP CX
+POP DI
+POP SI
+POP ES
+POP DS
+RET
+COPY_BG_TO_BUFFER ENDP
+; --- Wait for VGA VSync and copy ONLY radar graphics (rows 40..185) so HUD text NEVER flickers! ---
+RENDER_FRAME PROC NEAR
+PUSH DS
+PUSH ES
+PUSH SI
+PUSH DI
+PUSH CX
+PUSH DX
+PUSH AX
+MOV DX, 03DAh               ; VGA Input Status Register 1
+WAIT_VSYNC_END:
+IN AL, DX
+TEST AL, 08h                ; Check bit 3 (Vertical Retrace)
+JNZ WAIT_VSYNC_END
+WAIT_VSYNC_START:
+IN AL, DX
+TEST AL, 08h
+JZ WAIT_VSYNC_START
+MOV AX, BUFFER_SEG
+MOV DS, AX
+MOV AX, 0A000h              ; VGA video memory segment
+MOV ES, AX
+; Copy ONLY Y = 28..185 (offset 28320 = 8960, length 158320 = 50560 bytes = 12640 dwords)
+; This keeps top rows (0..27) and bottom row (192..199) completely untouched -> 0% text flicker!
+MOV SI, 8960
+MOV DI, 8960
+MOV CX, 12640
+CLD
+REP MOVSD
+POP AX
+POP DX
+POP CX
+POP DI
+POP SI
+POP ES
+POP DS
+RET
+RENDER_FRAME ENDP
+; ==========================================================
+; MINI-GAME HELPER PROCEDURES
+; ==========================================================
+; --- Handle hitting target slot SI (Enemy = +score, Friend = -life) ---
+HIT_TARGET_SLOT PROC NEAR
+MOV DI, SI
+SHR DI, 1
+CMP tgType[DI], 1           ; Did player accidentally shoot a Friend?
+JE HIT_FRIEND_PENALTY
+; Enemy destroyed: trigger explosion & increment score
+MOV AX, tgX[SI]
+MOV exX, AX
+MOV AX, tgY[SI]
+MOV exY, AX
+MOV exT, 8
+INC score
+MOV AX, score
+XOR DX, DX
+MOV BX, 5
+DIV BX                      ; Level up every 5 points
+CMP DX, 0
+JNE NO_LVL
+INC level
+CMP tSpd, 70                ; Cap max target speed at 70
+JAE NO_LVL
+ADD tSpd, 6                 ; Increase difficulty speed
+NO_LVL:
+MOV AX, 700                 ; High-pitched hit tone
+MOV CX, 3
+CALL PLAY_GAME_BEEP
+CALL SPAWN_TARGET_SLOT      ; Respawn new target in this slot
+CALL UPDATE_STATS
+MOV needPos, 1
+JMP END_HIT_TARGET
+HIT_FRIEND_PENALTY:
+DEC lives                   ; Penalty for shooting friendly target
+MOV dmgT, 10
+MOV AX, 3000                ; Low penalty buzz
+MOV CX, 6
+CALL PLAY_GAME_BEEP
+CALL SPAWN_TARGET_SLOT
+CALL UPDATE_STATS
+MOV needPos, 1
+END_HIT_TARGET:
+RET
+HIT_TARGET_SLOT ENDP
+; --- Move target slot SI using Fixed-Point Math & check arrival at base ---
+MOVE_TARGET_SLOT PROC NEAR
+; Add velocity * speed to fixed-point coordinates
+MOV AX, tgVX[SI]
+IMUL tSpd
+SAR AX, 5
+ADD tgFX[SI], AX
+MOV AX, tgVY[SI]
+IMUL tSpd
+SAR AX, 5
+ADD tgFY[SI], AX
+; Convert fixed-point back to screen pixels (divide by 256 via SHR 8)
+MOV AX, tgFX[SI]
+SHR AX, 8
+MOV tgX[SI], AX
+MOV AX, tgFY[SI]
+SHR AX, 8
+MOV tgY[SI], AX
+; Check Manhattan distance to center base (100, 100)
+MOV AX, tgX[SI]
+SUB AX, CENX
+JNS MT1
+NEG AX
+MT1:
+MOV BX, AX
+MOV AX, tgY[SI]
+SUB AX, CENY
+JNS MT2
+NEG AX
+MT2:
+ADD AX, BX
+CMP AX, 6                   ; Reached center base?
+JA MT_DONE
+MOV DI, SI
+SHR DI, 1
+CMP tgType[DI], 1
+JE FRIEND_ARRIVED_SAFE
+; Enemy hit the base -> lose 1 life!
+DEC lives
+MOV dmgT, 10
+MOV AX, 3000
+MOV CX, 6
+CALL PLAY_GAME_BEEP
+JMP AFTER_TARGET_ARRIVAL
+FRIEND_ARRIVED_SAFE:
+; Friend safely reached the base -> +1 score!
+INC score
+MOV AX, 500
+MOV CX, 3
+CALL PLAY_GAME_BEEP
+AFTER_TARGET_ARRIVAL:
+CALL SPAWN_TARGET_SLOT
+CALL UPDATE_STATS
+MOV needPos, 1
+MT_DONE:
+RET
+MOVE_TARGET_SLOT ENDP
+; --- Spawn target slot SI at random perimeter angle without overlapping ---
+SPAWN_TARGET_SLOT PROC NEAR
+PUSH SI
+MOV DI, SI
+SHR DI, 1
+; Randomly choose target type: Enemy (2) or Friend (1)
+CALL RANDOM
+TEST AX, 0400h
+JZ SPAWN_FRIEND_TGT
+MOV tgType[DI], 2
+JMP START_SPAWN_POS
+SPAWN_FRIEND_TGT:
+MOV tgType[DI], 1
+START_SPAWN_POS:
+MOV spawnTry, 0
+TRY_NEW_SPAWN_ANGLE:
+CALL RANDOM
+SHR AX, 4
+XOR DX, DX
+MOV BX, 180
+DIV BX                      ; DX = random angle index (0..179)
+SHL DX, 1
+MOV BX, DX
+MOV AX, sweepX[BX]          ; Get X on perimeter
+MOV tgX[SI], AX
+MOV CX, sweepY[BX]          ; Get Y on perimeter
+MOV tgY[SI], CX
+; --- Check distance against other targets to prevent overlapping ---
+INC spawnTry
+CMP spawnTry, 10            ; Max 10 retries to avoid infinite loop
+JAE ACCEPT_SPAWN_POS
+XOR DI, DI
+CHECK_OVERLAP_LOOP:
+CMP DI, SI                  ; Skip self
+JE NEXT_OVERLAP_SLOT
+CMP tgX[DI], 0              ; Skip uninitialized targets
+JE NEXT_OVERLAP_SLOT
+MOV AX, tgX[SI]
+SUB AX, tgX[DI]
+JNS OV_DX_OK
+NEG AX
+OV_DX_OK:
+MOV DX, AX
+MOV AX, tgY[SI]
+SUB AX, tgY[DI]
+JNS OV_DY_OK
+NEG AX
+OV_DY_OK:
+ADD AX, DX
+CMP AX, 25                  ; Too close (< 25px)? Pick another angle!
+JB TRY_NEW_SPAWN_ANGLE
+NEXT_OVERLAP_SLOT:
+ADD DI, 2
+CMP DI, 4
+JBE CHECK_OVERLAP_LOOP
+ACCEPT_SPAWN_POS:
+; Store fixed-point coordinates (X * 256, Y * 256)
+MOV AX, tgX[SI]
+SHL AX, 8
+MOV tgFX[SI], AX
+MOV AX, tgY[SI]
+SHL AX, 8
+MOV tgFY[SI], AX
+; Calculate normalized velocity vector toward center (100, 100)
+MOV AX, CENX
+SUB AX, tgX[SI]
+MOV lx0, AX
+MOV AX, CENY
+SUB AX, tgY[SI]
+MOV ly0, AX
+MOV AX, lx0
+OR AX, AX
+JNS SP1
+NEG AX
+SP1:
+MOV BX, AX
+MOV AX, ly0
+OR AX, AX
+JNS SP2
+NEG AX
+SP2:
+CMP AX, BX
+JBE SP3
+MOV BX, AX
+SP3:
+MOV AX, lx0
+SHL AX, 8
+CWD
+IDIV BX
+MOV tgVX[SI], AX
+MOV AX, ly0
+SHL AX, 8
+CWD
+IDIV BX
+MOV tgVY[SI], AX
+POP SI
+RET
+SPAWN_TARGET_SLOT ENDP
+; --- Linear Congruential Generator (LCG) Pseudo-Random Number Generator ---
+RANDOM PROC NEAR
+PUSH DX
+MOV AX, seed
+MOV DX, 25173               ; Multiplier constant
+MUL DX
+ADD AX, 13849               ; Increment constant
+OR AX, 1                    ; Keep seed odd/non-zero
+MOV seed, AX
+POP DX
+RET
+RANDOM ENDP
+; --- Render entire mini-game radar scene into G_BUF ---
+RENDER PROC NEAR
+PUSH ES
+MOV AX, GAME_BUF_SEG
+MOV ES, AX
+XOR DI, DI
+MOV CX, 20000               ; Clear 200x200 buffer (40000 bytes)
+XOR AX, AX
+REP STOSW
+; Draw filled dark-green radar disc using hwTab lookup table
+XOR BP, BP
+DISC_LP:
+MOV BX, BP
+MOV AL, hwTab[BX]
+XOR AH, AH
+MOV SI, AX
+MOV DX, CENY
+SUB DX, BP
+CALL DISC_ROW
+MOV DX, CENY
+ADD DX, BP
+CALL DISC_ROW
+INC BP
+CMP BP, RADIUS
+JBE DISC_LP
+POP ES
+; Draw concentric range rings and crosshairs
+MOV circX, CENX
+MOV circY, CENY
+MOV circC, 3
+MOV circR, 23
+CALL DRAW_CIRCLE
+MOV circR, 46
+CALL DRAW_CIRCLE
+MOV circR, 69
+CALL DRAW_CIRCLE
+MOV circC, 4
+MOV circR, 92
+CALL DRAW_CIRCLE
+MOV circR, 91
+CALL DRAW_CIRCLE
+DLINE CENX,CENY,8,100,2
+DLINE CENX,CENY,192,100,2
+DLINE CENX,CENY,100,8,2
+DLINE CENX,CENY,100,192,2
+DLINE CENX,CENY,35,35,2
+DLINE CENX,CENY,165,35,2
+DLINE CENX,CENY,35,165,2
+DLINE CENX,CENY,165,165,2
+; Draw fading radar sweep trail (14 steps)
+MOV CX, 14
+SWP_TR:
+PUSH CX
+MOV AX, sweepIdx
+SUB AX, CX
+JNS TR_OK
+ADD AX, 180
+TR_OK:
+SHL AX, 1
+MOV BX, AX
+MOV AX, CX
+DEC AX
+MOV DL, 3
+DIV DL
+MOV DL, 9
+SUB DL, AL
+MOV lcol, DL
+MOV lx0, CENX
+MOV ly0, CENY
+MOV AX, sweepX[BX]
+MOV lx1, AX
+MOV AX, sweepY[BX]
+MOV ly1, AX
+CALL DRAW_LINE
+POP CX
+DEC CX
+JNZ SWP_TR
+; Draw main bright green sweep line
+MOV BX, sweepIdx
+SHL BX, 1
+MOV lx0, CENX
+MOV ly0, CENY
+MOV AX, sweepX[BX]
+MOV lx1, AX
+MOV AX, sweepY[BX]
+MOV ly1, AX
+MOV lcol, 10
+CALL DRAW_LINE
+; Draw center base (flashes red if damaged)
+MOV circX, CENX
+MOV circY, CENY
+MOV circC, 10
+CMP dmgT, 0
+JE BASE_OK
+MOV circC, 11
+MOV AL, 11
+SUB AL, dmgT
+XOR AH, AH
+MOV BX, 6
+MUL BX
+MOV circR, AX
+CALL DRAW_CIRCLE
+BASE_OK:
+MOV circR, 2
+CALL DRAW_CIRCLE
+MOV circR, 4
+CALL DRAW_CIRCLE
+MOV CX, CENX
+MOV DX, CENY
+MOV AL, circC
+CALL PUTPIX
+; Draw all 3 targets with pulsing rings and diamond icons
+XOR SI, SI
+MOV CX, 3
+RENDER_TARGETS_LOOP:
+PUSH CX
+PUSH SI
+MOV AX, frameCnt
+SHR AX, 2
+AND AX, 7
+ADD AX, 8
+MOV circR, AX
+MOV AX, tgX[SI]
+MOV circX, AX
+MOV AX, tgY[SI]
+MOV circY, AX
+MOV DI, SI
+SHR DI, 1
+CMP tgType[DI], 1
+JE PULSE_FRIEND
+MOV circC, 18               ; Red pulse for Enemy
+JMP DO_PULSE_CIRCLE
+PULSE_FRIEND:
+MOV circC, 9                ; Green pulse for Friend
+DO_PULSE_CIRCLE:
+CALL DRAW_CIRCLE
+CALL DRAW_DIAMOND_SLOT
+POP SI
+POP CX
+ADD SI, 2
+LOOP RENDER_TARGETS_LOOP
+; Draw expanding explosion rings if active
+CMP exT, 0
+JE NO_EXP
+MOV AL, 9
+SUB AL, exT
+XOR AH, AH
+MOV BX, 3
+MUL BX
+MOV circR, AX
+MOV AX, exX
+MOV circX, AX
+MOV AX, exY
+MOV circY, AX
+MOV circC, 13
+CALL DRAW_CIRCLE
+SUB circR, 2
+MOV circC, 12
+CALL DRAW_CIRCLE
+NO_EXP:
+; Draw yellow crosshair cursor if mouse is inside radar area
+CMP mouseX, 199
+JA NO_CUR
+CMP mouseY, 199
+JA NO_CUR
+MOV SI, 3
+CUR_LP:
+MOV AL, 14
+MOV CX, mouseX
+ADD CX, SI
+MOV DX, mouseY
+CALL PUTPIX
+MOV CX, mouseX
+SUB CX, SI
+MOV DX, mouseY
+CALL PUTPIX
+MOV CX, mouseX
+MOV DX, mouseY
+ADD DX, SI
+CALL PUTPIX
+MOV CX, mouseX
+MOV DX, mouseY
+SUB DX, SI
+CALL PUTPIX
+INC SI
+CMP SI, 7
+JBE CUR_LP
+NO_CUR:
+RET
+RENDER ENDP
+; --- Fill horizontal span inside radar disc ---
+DISC_ROW PROC NEAR
+SHL BX, 3
+MOV AX, DX
+SHL AX, 6
+ADD BX, AX
+MOV AX, DX
+SHL AX, 7
+ADD BX, AX
+ADD BX, CENX
+SUB BX, SI
+MOV DI, BX
+MOV CX, SI
+SHL CX, 1
+INC CX
+MOV AL, 1
+REP STOSB
+RET
+DISC_ROW ENDP
+; --- Draw diamond shape for target slot ---
+DRAW_DIAMOND_SLOT PROC NEAR
+MOV curX, SI
+MOV SI, -5
+DD_ROW:
+MOV AX, SI
+OR AX, AX
+JNS DD_A
+NEG AX
+DD_A:
+MOV BX, 5
+SUB BX, AX
+MOV DI, BX
+NEG DI
+DD_COL:
+PUSH BX
+MOV BX, curX
+MOV AX, tgX[BX]
+ADD AX, DI
+MOV CX, AX
+MOV AX, tgY[BX]
+ADD AX, SI
+MOV DX, AX
+POP BX
+MOV AX, DI
+OR AX, AX
+JNS DD_B
+NEG AX
+DD_B:
+MOV BP, AX
+MOV AX, SI
+OR AX, AX
+JNS DD_C
+NEG AX
+DD_C:
+ADD BP, AX
+PUSH BX
+MOV BX, curX
+SHR BX, 1
+CMP tgType[BX], 1
+POP BX
+JE DRAW_FRIEND_DIAMOND
+MOV AL, 11
+CMP BP, 2
+JA DD_P
+MOV AL, 12
+JMP DD_P
+DRAW_FRIEND_DIAMOND:
+MOV AL, 10
+CMP BP, 2
+JA DD_P
+MOV AL, 14
+DD_P:
+CALL PUTPIX
+INC DI
+CMP DI, BX
+JLE DD_COL
+INC SI
+CMP SI, 5
+JLE DD_ROW
+RET
+DRAW_DIAMOND_SLOT ENDP
+; --- Plot pixel into 200x200 game buffer (Y*200 + X) ---
+PUTPIX PROC NEAR
+CMP CX, 199
+JA PP_RET
+CMP DX, 199
+JA PP_RET
+PUSH ES
+PUSH BX
+PUSH AX
+MOV BX, GAME_BUF_SEG
+MOV ES, BX
+MOV BX, DX
+SHL BX, 3                   ; Y * 8
+MOV AX, DX
+SHL AX, 6                   ; Y * 64
+ADD BX, AX
+MOV AX, DX
+SHL AX, 7                   ; Y * 128
+ADD BX, AX                  ; Total = Y * 200
+ADD BX, CX                  ; + X
+POP AX
+MOV ES:[BX], AL
+POP BX
+POP ES
+PP_RET:
+RET
+PUTPIX ENDP
+; --- Helper to plot circle octant offset ---
+PLOT_OFF PROC NEAR
+PUSH AX
+PUSH BX
+PUSH CX
+PUSH DX
+ADD AX, circX
+MOV CX, AX
+ADD BX, circY
+MOV DX, BX
+MOV AL, circC
+CALL PUTPIX
+POP DX
+POP CX
+POP BX
+POP AX
+RET
+PLOT_OFF ENDP
+; --- Midpoint / Bresenham Full Circle Algorithm (8 symmetric octants) ---
+DRAW_CIRCLE PROC NEAR
+PUSHA
+MOV AX, circR
+MOV curX, AX
+MOV curY, 0
+MOV AX, 1
+SUB AX, circR
+MOV circD, AX
+DC_LP:
+MOV AX, curX
+CMP AX, curY
+JL DC_END
+MOV SI, curX
+MOV DI, curY
+MOV AX, SI
+MOV BX, DI
+CALL PLOT_OFF
+MOV AX, SI
+NEG AX
+MOV BX, DI
+CALL PLOT_OFF
+MOV AX, SI
+MOV BX, DI
+NEG BX
+CALL PLOT_OFF
+MOV AX, SI
+NEG AX
+MOV BX, DI
+NEG BX
+CALL PLOT_OFF
+MOV AX, DI
+MOV BX, SI
+CALL PLOT_OFF
+MOV AX, DI
+NEG AX
+MOV BX, SI
+CALL PLOT_OFF
+MOV AX, DI
+MOV BX, SI
+NEG BX
+CALL PLOT_OFF
+MOV AX, DI
+NEG AX
+MOV BX, SI
+NEG BX
+CALL PLOT_OFF
+INC curY
+CMP circD, 0
+JGE DC_ELSE
+MOV AX, curY
+SHL AX, 1
+INC AX
+ADD circD, AX
+JMP DC_LP
+DC_ELSE:
+DEC curX
+MOV AX, curY
+SUB AX, curX
+SHL AX, 1
+INC AX
+ADD circD, AX
+JMP DC_LP
+DC_END:
+POPA
+RET
+DRAW_CIRCLE ENDP
+; --- DDA Fixed-Point Line Drawing Algorithm for Mini-Game ---
+DRAW_LINE PROC NEAR
+PUSHA
+MOV AX, lx1
+SUB AX, lx0
+MOV lxi, AX
+MOV AX, ly1
+SUB AX, ly0
+MOV lyi, AX
+MOV AX, lxi
+OR AX, AX
+JNS DL1
+NEG AX
+DL1:
+MOV BX, AX
+MOV AX, lyi
+OR AX, AX
+JNS DL2
+NEG AX
+DL2:
+CMP AX, BX
+JBE DL3
+MOV BX, AX
+DL3:
+OR BX, BX
+JNZ DL4
+INC BX
+DL4:
+MOV lN, BX
+MOV AX, lxi
+SHL AX, 8
+CWD
+IDIV BX
+MOV lxi, AX
+MOV AX, lyi
+SHL AX, 8
+CWD
+IDIV BX
+MOV lyi, AX
+MOV AX, lx0
+SHL AX, 8
+ADD AX, 128
+MOV lxf, AX
+MOV AX, ly0
+SHL AX, 8
+ADD AX, 128
+MOV lyf, AX
+MOV CX, lN
+INC CX
+DL_LP:
+PUSH CX
+MOV AX, lxf
+SHR AX, 8
+MOV CX, AX
+MOV AX, lyf
+SHR AX, 8
+MOV DX, AX
+MOV AL, lcol
+CALL PUTPIX
+MOV AX, lxi
+ADD lxf, AX
+MOV AX, lyi
+ADD lyf, AX
+POP CX
+DEC CX
+JNZ DL_LP
+POPA
+RET
+DRAW_LINE ENDP
+; --- Copy 200x200 G_BUF to left side of 320x200 VGA memory (0A000h) ---
+BLIT PROC NEAR
+PUSH DS
+PUSH ES
+MOV AX, GAME_BUF_SEG
+MOV DS, AX
+XOR SI, SI
+MOV AX, 0A000h
+MOV ES, AX
+XOR DI, DI
+MOV DX, 200
+BL_ROW:
+MOV CX, 100                 ; Copy 100 words = 200 pixels per row
+REP MOVSW
+ADD DI, 120                 ; Skip right 120 pixels (side control panel)
+DEC DX
+JNZ BL_ROW
+POP ES
+POP DS
+RET
+BLIT ENDP
+; --- Wait for vertical retrace (VSync) ---
+WAIT_FRAME PROC NEAR
+MOV CX, 1
+WF_NEXT:
+MOV DX, 3DAh
+WF_A:
+IN AL, DX
+TEST AL, 8
+JNZ WF_A
+WF_B:
+IN AL, DX
+TEST AL, 8
+JZ WF_B
+LOOP WF_NEXT
+RET
+WAIT_FRAME ENDP
+; --- Load custom 22-color RGB palette into VGA DAC ---
+SET_PALETTE PROC NEAR
+MOV DX, 3C8h
+XOR AL, AL                  ; Start at color index 0
+OUT DX, AL
+INC DX
+LEA SI, palTab
+MOV CX, 66                  ; 22 colors * 3 bytes (R, G, B) = 66 bytes
+REP OUTSB
+RET
+SET_PALETTE ENDP
+; --- Draw solid filled rectangle directly in VGA memory ---
+FILL_RECT PROC NEAR
+PUSHA
+PUSH ES
+MOV AX, 0A000h
+MOV ES, AX
+MOV AX, rcY
+MOV BX, AX
+SHL AX, 8
+SHL BX, 6
+ADD AX, BX
+ADD AX, rcX
+MOV DI, AX
+MOV DX, rcH
+MOV AL, rcC
+FR_ROW:
+MOV CX, rcW
+REP STOSB
+ADD DI, 320
+SUB DI, rcW
+DEC DX
+JNZ FR_ROW
+POP ES
+POPA
+RET
+FILL_RECT ENDP
+; --- Draw 11x10 pixel heart icon using heartBmp bitmask ---
+DRAW_HEART PROC NEAR
+PUSHA
+XOR SI, SI
+XOR BP, BP
+DH_ROW:
+MOV BX, heartBmp[SI]
+MOV DX, 0400h               ; Bitmask starting at bit 10
+XOR CX, CX
+DH_COL:
+TEST BX, DX
+JZ DH_SKIP
+MOV AL, hcol
+CMP AL, 19
+JNE DH_PUT
+CMP BP, 1
+JNE DH_PUT
+CMP CX, 1
+JB DH_PUT
+CMP CX, 2
+JA DH_PUT
+MOV AL, 20                  ; White specular shine pixel on active heart
+DH_PUT:
+MOV rcC, AL
+MOV AX, CX
+SHL AX, 1
+ADD AX, hx
+MOV rcX, AX
+MOV AX, BP
+SHL AX, 1
+ADD AX, hy
+MOV rcY, AX
+MOV rcW, 2
+MOV rcH, 2
+CALL FILL_RECT
+DH_SKIP:
+SHR DX, 1
+INC CX
+CMP CX, 11
+JB DH_COL
+ADD SI, 2
+INC BP
+CMP BP, 10
+JB DH_ROW
+POPA
+RET
+DRAW_HEART ENDP
+; --- Draw static UI borders and labels on right side panel ---
+DRAW_PANEL PROC NEAR
+RECT 0,0,320,200,0
+RECT 0,0,200,1,4
+RECT 0,199,200,1,4
+RECT 0,0,1,200,4
+RECT 199,0,1,200,4
+RECT 204,0,116,200,15
+RECT 204,0,116,1,4
+RECT 204,199,116,1,4
+RECT 204,0,1,200,4
+RECT 319,0,1,200,4
+RECT 208,20,104,1,3
+RECT 208,76,104,1,3
+RECT 208,122,104,1,3
+RECT 208,166,104,1,3
+TXT tTitle,1,26,14
+TXT tStatus,3,26,21
+TXT tXPos,6,26,21
+TXT tYPos,7,26,21
+TXT tRange,8,26,21
+TXT tKm,8,38,21
+TXT tThreat,10,26,21
+TXT tScore,13,26,21
+TXT tLevel,14,26,21
+TXT tLives,16,26,21
+TXT hint1,21,26,21
+TXT hint2,22,26,21
+TXT hint3,23,26,21
+RET
+DRAW_PANEL ENDP
+; --- Redraw Score, Level, and Heart Icons on side panel ---
+UPDATE_STATS PROC NEAR
+RECT 272,104,24,8,15
+MOV DH, 13
+MOV DL, 34
+MOV AX, score
+MOV BL, 13
+CALL PRINT_NUM_AT
+RECT 272,112,24,8,15
+MOV DH, 14
+MOV DL, 34
+XOR AH, AH
+MOV AL, level
+MOV BL, 13
+CALL PRINT_NUM_AT
+RECT 208,138,104,24,15
+MOV hx, 212
+MOV hy, 140
+XOR SI, SI
+UH_LP:
+MOV hcol, 19                ; Red active heart
+MOV AX, SI
+CMP AL, lives
+JB UH_DRAW
+MOV hcol, 18                ; Dark red lost heart
+UH_DRAW:
+CALL DRAW_HEART
+ADD hx, 30
+INC SI
+CMP SI, 3
+JB UH_LP
+RET
+UPDATE_STATS ENDP
+; --- Trigger continuous HUD update ---
+UPDATE_POS_IF_CHANGED PROC NEAR
+CALL UPDATE_POS
+RET
+UPDATE_POS_IF_CHANGED ENDP
+; --- Smart HUD Tracker: Find closest ENEMY target and display its coords & threat ---
+UPDATE_POS PROC NEAR
+MOV needPos, 0
+MOV distV, 999              ; Initialize min distance with large number
+MOV bestTgtSI, 0            ; Default to first slot
+XOR SI, SI
+MOV CX, 3
+FIND_CLOSEST_ENEMY:
+MOV DI, SI
+SHR DI, 1
+CMP tgType[DI], 2           ; Only track Enemy targets (type = 2)
+JNE NEXT_CLOSEST_CHK
+; Compute approximate distance from center (100, 100)
+MOV AX, tgX[SI]
+SUB AX, CENX
+OR AX, AX
+JNS FC1
+NEG AX
+FC1:
+MOV BX, AX
+MOV AX, tgY[SI]
+SUB AX, CENY
+OR AX, AX
+JNS FC2
+NEG AX
+FC2:
+CMP AX, BX
+JAE FC3
+XCHG AX, BX
+FC3:
+SHR BX, 1
+ADD AX, BX
+CMP AX, distV               ; Is this enemy closer than previous best?
+JAE NEXT_CLOSEST_CHK
+MOV distV, AX
+MOV bestTgtSI, SI           ; Save closest enemy index
+NEXT_CLOSEST_CHK:
+ADD SI, 2
+LOOP FIND_CLOSEST_ENEMY
+; If all 3 active targets are Friends, show slot 0 safely as LOW (SAFE)
+CMP distV, 999
+JNE HAS_ENEMY_TARGET
+MOV bestTgtSI, 0
+MOV AX, tgX[0]
+SUB AX, CENX
+OR AX, AX
+JNS FE1
+NEG AX
+FE1:
+MOV BX, AX
+MOV AX, tgY[0]
+SUB AX, CENY
+OR AX, AX
+JNS FE2
+NEG AX
+FE2:
+CMP AX, BX
+JAE FE3
+XCHG AX, BX
+FE3:
+SHR BX, 1
+ADD AX, BX
+MOV distV, AX
+MOV curZone, 0              ; Safe zone (no active enemies)
+JMP DISPLAY_TARGET_HUD
+HAS_ENEMY_TARGET:
+; Determine threat zone based on closest enemy distance
+MOV curZone, 0              ; > 60px = LOW (SAFE)
+CMP distV, 60
+JA DISPLAY_TARGET_HUD
+MOV curZone, 1              ; 31..60px = MEDIUM
+CMP distV, 30
+JA DISPLAY_TARGET_HUD
+MOV curZone, 2              ; <= 30px = HIGH DANGER!
+DISPLAY_TARGET_HUD:
+MOV SI, bestTgtSI
+; Print X POS, Y POS, and RANGE (KM)
+RECT 272,48,24,8,15
+MOV DH, 6
+MOV DL, 34
+MOV AX, tgX[SI]
+MOV BL, 10
+CALL PRINT_NUM_AT
+RECT 272,56,24,8,15
+MOV DH, 7
+MOV DL, 34
+MOV AX, tgY[SI]
+MOV BL, 10
+CALL PRINT_NUM_AT
+RECT 272,64,24,8,15
+MOV AX, distV
+MOV BX, 3
+MUL BX
+MOV DH, 8
+MOV DL, 34
+MOV BL, 10
+CALL PRINT_NUM_AT
+; Only redraw Status & Threat text if threat zone changed
+MOV AL, curZone
+CMP AL, lastZone
+JE UP_END
+MOV lastZone, AL
+RECT 208,32,104,8,15
+RECT 208,88,104,8,15
+CMP curZone, 2
+JE Z_H
+CMP curZone, 1
+JE Z_M
+TXT sScan,4,26,10
+TXT zLow,11,26,10
+JMP UP_END
+Z_M:
+TXT sScan,4,26,10
+TXT zMed,11,26,13
+JMP UP_END
+Z_H:
+TXT sAlert,4,26,11
+TXT zHigh,11,26,11
+UP_END:
+RET
+UPDATE_POS ENDP
+; --- Print single colored character at cursor (DH=Row, DL=Col, AL=Char, BL=Color) ---
+PRINT_CHAR_AT PROC NEAR
+PUSH AX
+PUSH BX
+PUSH CX
+MOV AH, 02h
+MOV BH, 0
+INT 10h
+POP CX
+POP BX
+POP AX
+PUSH AX
+PUSH BX
+PUSH CX
+MOV AH, 09h
+MOV BH, 0
+MOV CX, 1
+INT 10h
+POP CX
+POP BX
+POP AX
+RET
+PRINT_CHAR_AT ENDP
+; --- Print '$' terminated colored string at (DH=Row, DL=Col) ---
+PRINT_STR_AT PROC NEAR
+MOV AH, 02h
+MOV BH, 0
+INT 10h
+PS_NXT:
+LODSB
+CMP AL, '$'
+JE PS_FIN
+PUSH BX
+MOV AH, 09h
+MOV BH, 0
+MOV CX, 1
+INT 10h
+POP BX
+INC DL
+MOV AH, 02h
+INT 10h
+JMP PS_NXT
+PS_FIN:
+RET
+PRINT_STR_AT ENDP
+; --- Print 3-digit number in AX at (DH=Row, DL=Col) with color BL ---
+PRINT_NUM_AT PROC NEAR
+MOV numCol, BL
+PUSH DX
+MOV CX, 3
+MOV SI, 10
+PN_L1:
+XOR DX, DX
+DIV SI
+PUSH DX
+LOOP PN_L1
+POP AX
+POP BX
+POP CX
+POP DX
+PUSH CX
+PUSH BX
+PUSH AX
+MOV CX, 3
+PN_L2:
+POP AX
+ADD AL, 30h
+MOV BL, numCol
+CALL PRINT_CHAR_AT
+INC DL
+LOOP PN_L2
+RET
+PRINT_NUM_AT ENDP
+; --- Non-blocking PC Speaker beep for mini-game (AX=Freq, CL=Duration frames) ---
+PLAY_GAME_BEEP PROC NEAR
+MOV gameSndT, CL
+PUSH AX
+MOV AL, 182
+OUT 43h, AL
+POP AX
+OUT 42h, AL
+MOV AL, AH
+OUT 42h, AL
+IN AL, 61h
+OR AL, 00000011b
+OUT 61h, AL
+RET
+PLAY_GAME_BEEP ENDP
+END MAIN
